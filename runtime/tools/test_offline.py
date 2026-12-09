@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def tracked_files() -> list[str]:
     try:
-        out = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '-z', '--', '.'])
+        out = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '-z', '--', '.'], stderr=subprocess.DEVNULL)
         files = [p.decode() for p in out.split(b'\0') if p]
         if files:
             return files

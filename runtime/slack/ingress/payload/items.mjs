@@ -458,7 +458,9 @@ export function openItems(file, { now = () => Date.now() } = {}) {
     // 派给子会话：记下是哪个会话，排好第一次回头看。
     dispatch(id, session, lookbackAt = null) {
       const item = mustGet(id);
+      if (!OPEN_STATUSES.includes(item.status)) throw Object.assign(new Error('ITEM_CLOSED'), { code: 'ITEM_CLOSED' });
       mustNotAwaitApproval(item);
+      if (item.status === 'awaiting_owner' && item.approved_at == null) throw Object.assign(new Error('NOT_APPROVED'), { code: 'NOT_APPROVED' });
       mustBeMemberOrApproved(item);
       run("UPDATE items SET sub_session = ?, status = 'in_progress' WHERE id = ?", session, item.id);
       armLookback(item.id, lookbackAt);

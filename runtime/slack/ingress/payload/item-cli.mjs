@@ -36,7 +36,7 @@ function parse(argv) {
 }
 
 const fail = (code) => Object.assign(new Error(code), { code });
-const text = (value) => (typeof value === 'string' && value ? value : null);
+const text = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
 
 function minutesFlag(value, name) {
   const n = Number(value);
@@ -204,7 +204,7 @@ export async function runItemCommand(argv, options = {}) {
   return out;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1])) {
   try {
     console.log(JSON.stringify(await runItemCommand(process.argv.slice(2))));
   } catch (err) {

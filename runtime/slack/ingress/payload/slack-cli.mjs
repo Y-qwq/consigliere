@@ -251,11 +251,13 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   // bot 进不去的私有频道：不偷偷换回 Owner 的身份，报给助理去问 Owner。
   const botRefused = (error) => (['not_in_channel', 'channel_not_found'].includes(error) ? 'BOT_NOT_IN_CHANNEL' : error);
 
-  // 先把图片传到 Slack，此时还不出现在任何对话里；文件名经过密钥检查，失败就什么都不发。
+  // 先把图片传到 Slack，此时还不出现在任何对话里；上传前先全量扫描所有文件名，命中密钥则一张都不上传。
   async function stageImages(images, token) {
-    const staged = [];
     for (const image of images) {
       if (findSecret(image.name)) return { error: 'SECRET_PATTERN' };
+    }
+    const staged = [];
+    for (const image of images) {
       const target = await slackRead('files.getUploadURLExternal', { filename: image.name, length: String(image.data.length) }, token);
       if (!target.ok || !target.upload_url || !target.file_id) return { error: target.error || 'IMAGE_UPLOAD_FAILED' };
       const sent = await fetchImpl(target.upload_url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: image.data });
@@ -683,7 +685,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     const chunks = splitBody(cleanBody, MARKDOWN_LIMIT - 200);
     const inThread = thread_ts !== '-' && thread_ts !== 'null';
 
-    // 助理标识不能由调用方关掉；只有发给 Sherlock 的私聊不带。
+    // 助理标识不能由调用方关掉；仅配置的 unsignedDmChannels 例外不带。
     const omitSignature = OWNER.unsignedDmChannels.includes(channel);
 
     // 不挂在事项上的消息（例行日报这类）和 reply-item 用同一条身份规则：
@@ -798,7 +800,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1])) {
   let result;
   try {
     result = await runCli(process.argv.slice(2));

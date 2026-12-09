@@ -425,7 +425,7 @@ test("an unusable ledger loses nothing silently: Owner is told which message was
   const f = fixture(t, { ownerChannel: 'slack_bot' });
   fs.mkdirSync(f.dbFile);
   const acks = await f.deliver(f.bridge, mention('260.1'));
-  assert.equal(acks.length, 1);
+  assert.equal(acks.length, 0, 'unusable ledger withholds Socket Mode ACK so Slack retries');
   assert.equal(f.wakes.length, 0);
   assert.ok(f.logs.some((line) => line.includes('LEDGER_OPEN_FAILED')));
   assert.ok(f.posts.some((p) => p.text.includes('账本不可用') && p.text.includes('CFAKECHAN1') && p.text.includes('260.1')));

@@ -395,7 +395,8 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
     try {
       const parsed = JSON.parse(raw);
       const built = buildPlanBlock(parsed);
-      return built.error ? null : built.block;
+      if (built.error || findSecret(built.textForSecretScan)) return null;
+      return built.block;
     } catch {
       return null;
     }
@@ -767,7 +768,7 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
         const existingTs = store.getMeta(msgKey);
         if (!existingTs) return { updated: true, cleared: true };
         const up = await updateMessage(ch, existingTs, '⚪ **进度条已清除**');
-        if (!up.updated && !['message_not_found', 'cant_update_message'].includes(up.reason)) {
+        if (!up.updated && up.reason !== 'message_not_found') {
           return { updated: false, reason: up.reason };
         }
         store.setMeta(msgKey, '');

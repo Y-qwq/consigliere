@@ -17,8 +17,8 @@ const SIG_TRIGGERED = "✦ Owner's Siri · Triggered by Owner";
 // 主人与助理的身份来自 config.json 的 owner 段；测试用虚构 ID。
 const OWNER_ID = 'UFAKEOWNER1';
 const SELF_DM = 'DFAKESELF01';
-const SHERLOCK_DM = 'DFAKESHERL1';
-const OWNER_CONFIG = { name: 'Owner', userId: OWNER_ID, selfDmChannel: SELF_DM, assistant: { name: 'Siri', botUserId: 'UFAKESIRI01' }, unsignedDmChannels: [SHERLOCK_DM] };
+const UNSIGNED_DM = 'DFAKEUNSIG1';
+const OWNER_CONFIG = { name: 'Owner', userId: OWNER_ID, selfDmChannel: SELF_DM, assistant: { name: 'Siri', botUserId: 'UFAKESIRI01' }, unsignedDmChannels: [UNSIGNED_DM] };
 const monday10 = Date.UTC(2026, 10, 16, 2, 0);
 // 运行时拼出来的假凭据，仓库里不出现完整的匹配串。
 const fakeToken = ['xo', 'xb-'].join('') + 'F'.repeat(24);
@@ -97,8 +97,8 @@ test('the caller cannot switch the signature off', async (t) => {
   const raw = await f.cli('--no-sig', 'reply', 'CFAKECHAN2', '700.0', 'synthetic note');
   assert.equal(raw.output.noSigIgnored, true);
   for (const call of f.calls) assert.equal(call.body.blocks.at(-1).elements[0].text, SIG_AUTOPILOT);
-  // 发给 Sherlock 的私聊是原有的例外，保持不带标识。
-  await f.cli('send', SHERLOCK_DM, '-', 'synthetic question');
+  // 配置在 unsignedDmChannels 里的私聊保持不带标识。
+  await f.cli('send', UNSIGNED_DM, '-', 'synthetic question');
   assert.equal(f.calls[2].body.blocks, undefined);
   assert.equal(f.calls[2].body.thread_ts, undefined);
 });

@@ -174,7 +174,7 @@ node slack-cli.mjs react|unreact <channel> <timestamp> <name>
 - **个人身份 AI 双签名**：以主人个人账号发出时，自动附带 context 签名且不可禁用（`--no-sig` 已忽略）：
   - 来自 Owner 主动触发（`self`、`eyes`）、经 Owner 批准（`approved_at`）或 `--as-owner`：`✦ Owner's Siri · Triggered by Owner`
   - 其余自动档：`✦ Owner's Siri · AI Autopilot`
-  - 频道 Bot 发信、Bot DM 与发给 Sherlock 的私聊不加此签名。
+  - 频道 Bot 发信、Bot DM 与 `owner.unsignedDmChannels` 例外私聊不加此签名。
 - **内容防泄漏**：发送前使用与 `tools/secret_scan.py` 一致的密钥正则（含 Slack app token）扫描正文；命中则阻断发送（退出码 `2`，错误码 `SECRET_PATTERN`），`reply-item` 同时将该事项降为 `manual` 通知 Owner。
 - **原生 Slack `plan` 进度块**：`reply-item --plan-file`（仅 bot 身份）、`update --plan-file` 与 `plan-item` 支持嵌入并原地刷新 Slack 原生 `plan` Block Kit 块（`type: "plan"`，`tasks[].status` 支持 `pending`/`in_progress`/`complete`/`error`，可带 `sources` URL 胶囊与 `output`）；每次更新自动生成新的 `block_id` 避免客户端缓存不重绘，同时全部文案照常经过 `findSecret` 出站扫描。`plan-item` 会把进度条持久挂在该事项的 Bot 私聊主楼状态卡内（或 bot 私聊交办 thread 的固定进度消息上，上方附一行 Markdown 进展说明：传 `--text` 用自定义文案，未传按步骤状态自动生成）并随后续状态刷新保留，直到 `--clear`。
 - **图片校验**：`--image` 最多 10 张、单张 ≤ 20 MB，按文件头魔数校验 PNG/JPEG/GIF/WebP（不信扩展名），图文通过 `files.completeUploadExternal` 合为同一条消息发出。

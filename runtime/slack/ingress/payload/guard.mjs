@@ -187,6 +187,8 @@ export function createGuard({ baseDir, config, settings, runCli = spawnCli, git 
     if (dirty.code !== 0 || dirty.stdout) return { error: 'NOT_COMMITTED' };
     const fetched = git(checkout, ['fetch', '-q', 'origin']);
     if (fetched.code !== 0) return { error: 'FETCH_FAILED' };
+    const upstream = git(checkout, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+    if (upstream.code === 0 && upstream.stdout && !upstream.stdout.startsWith('origin/')) return { error: 'WRONG_UPSTREAM' };
     const ahead = git(checkout, ['rev-list', '--count', '@{u}..HEAD']);
     if (ahead.code !== 0 || ahead.stdout !== '0') return { error: 'NOT_PUSHED' };
     const commit = git(checkout, ['log', '-1', '--format=%H', '--', target.path]).stdout || null;

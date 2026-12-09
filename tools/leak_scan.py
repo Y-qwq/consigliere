@@ -62,7 +62,7 @@ def load_blocklist(path_str: str | None) -> list[tuple[str, re.Pattern]]:
 
 def list_files(staged_only: bool) -> list[str]:
     if staged_only:
-        out = subprocess.check_output(['git', '-C', str(ROOT), 'diff', '--cached', '--name-only', '-z', '--diff-filter=ACM'])
+        out = subprocess.check_output(['git', '-C', str(ROOT), 'diff', '--cached', '--name-only', '-z', '--diff-filter=ACMRT'])
         return [p.decode() for p in out.split(b'\0') if p]
     try:
         out = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '-z'])
@@ -134,27 +134,25 @@ def scan_file(rel: str, staged_only: bool, blocked: list[tuple[str, re.Pattern]]
 
 
 def scan_commits(all_commits: bool, blocked: list[tuple[str, re.Pattern]]) -> list[dict]:
-    if not blocked and not all_commits:
-        return []
     rev_args = ['--all'] if all_commits else ['HEAD']
     try:
         out = subprocess.check_output(
-            ['git', '-C', str(ROOT), 'log', *rev_args, '--format=%H\t%an\t%ae\t%cn\t%ce\t%s'],
+            ['git', '-C', str(ROOT), 'log', *rev_args, '--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e'],
             text=True, stderr=subprocess.DEVNULL,
         )
     except Exception:
         return []
     findings: list[dict] = []
-    for line in out.splitlines():
-        parts = line.split('\t', 5)
+    for rec in out.split('\x1e'):
+        rec = rec.strip()
+        if not rec:
+            continue
+        parts = rec.split('\x1f', 5)
         if len(parts) < 6:
             continue
-        sha, an, ae, cn, ce, subj = parts
-        meta = f'{an} <{ae}> / {cn} <{ce}> | {subj}'
-        for rule, pat in blocked:
-            m = pat.search(meta)
-            if m:
-                findings.append({'file': f'commit:{sha[:8]}', 'line': 0, 'rule': f'commit:{rule}', 'match': m.group(0)})
+        sha, an, ae, cn, ce, body = parts
+        meta = f'{an} <{ae}> / {cn} <{ce}>\n{body}'
+        findings.extend(scan_text(f'commit:{sha[:8]}', meta, blocked, check_slack_ids=True))
     return findings
 
 

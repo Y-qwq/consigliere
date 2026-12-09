@@ -60,7 +60,7 @@ export async function runGuardCli(argv, { baseDir = BASE_DIR, env = process.env,
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1])) {
   const result = await runGuardCli(process.argv.slice(2));
   if (result.usage) console.error(USAGE);
   console.log(JSON.stringify(result.output));

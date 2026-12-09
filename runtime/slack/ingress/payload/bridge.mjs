@@ -161,8 +161,8 @@ function classifyPending(ev, { entries, workHours, mentionGroups = [], ownerOnly
   // @了 Owner 所在、配置里列出的用户组：正文里是 <!subteam^S…>，blocks 里是 usergroup 元素。
   const groupMention = mentionGroups.some((id) => text.includes(`<!subteam^${id}`) || blocksStr.includes(`"usergroup_id":"${id}"`));
   let entry = null;
-  // bot 私聊里 Owner 说的每一句都是对助理说的，不用 @自己；bot 自己发的不算。
-  if (botDm) entry = ev.user === OWNER_USER_ID && !ev.bot_id && entries.includes('self') ? 'self' : null;
+  // bot 私聊里 Owner 本人（非 bot/app 代发）说的每一句都是对助理说的，不用 @自己；bot 自己发的不算。
+  if (botDm) entry = ev.user === OWNER_USER_ID && !ev.bot_id && !ev.app_id && entries.includes('self') ? 'self' : null;
   // Owner 自己的发言只有本人（非 bot/app 代发）@自己 或 @助理 才算交办，在哪里都一样；自 DM 里只认这两种。别人 @助理 不入账。
   else if (ev.user === OWNER_USER_ID && !ev.bot_id && !ev.app_id) entry = (mention || mentionsAssistant) && entries.includes('self') ? 'self' : null;
   else if (selfDm) entry = null;
@@ -272,8 +272,8 @@ function recordPending(ev, payload = {}) {
     if (inDm && payload.authorizations?.[0]?.is_bot === true && ev.channel !== botChannel) {
       return { pending: null, recorded: null, reason: 'not_owner_bot_dm' };
     }
-    // Owner 在 bot 私聊里回复改规则的申请（"批准"/"拒绝"）：由 bridge 处理，不入账、不交给助理。
-    if (botChannel && ev.type === 'message' && ev.channel === botChannel && ev.user === OWNER_USER_ID && !ev.bot_id
+    // Owner 本人（非 bot/app 代发）在 bot 私聊里回复改规则的申请（"批准"/"拒绝"）：由 bridge 处理，不入账、不交给助理。
+    if (botChannel && ev.type === 'message' && ev.channel === botChannel && ev.user === OWNER_USER_ID && !ev.bot_id && !ev.app_id
       && !ev.subtype && ev.thread_ts && ev.thread_ts !== ev.ts) {
       const request = guard().noticeOf(ev.thread_ts);
       if (request) return { pending: null, recorded: null, guardReply: { ...request, threadTs: ev.thread_ts, text: String(ev.text || '').trim() } };
@@ -293,7 +293,13 @@ function recordPending(ev, payload = {}) {
   if (!pending) return { pending: null, recorded: null, answer, resolved, mutedByOwner };
   let recorded = null, writeFailed = false;
   try {
-    recorded = ledgerStore()?.record(pending) || null;
+    const store = ledgerStore();
+    if (!store) {
+      writeFailed = true;
+      ledgerError('LEDGER_UNAVAILABLE');
+    } else {
+      recorded = store.record(pending) || null;
+    }
   } catch {
     writeFailed = true;
     ledgerError('LEDGER_WRITE_FAILED');
@@ -883,8 +889,9 @@ async function scanLookback(store) {
 // 不每分钟都问 Slack：每件事在每个 bridge 进程里读一次，之后只在要提醒它、当天要发简报之前再各读一次。
 // 一个 thread 一次 conversations.replies，最多看 200 条。
 const resolveReads = new Set();
-async function threadMessages(channel, ts) {
-  const url = `https://slack.com/api/conversations.replies?channel=${encodeURIComponent(channel)}&ts=${encodeURIComponent(ts)}&limit=200`;
+async function threadMessages(channel, ts, oldest = null) {
+  const oldestParam = oldest ? `&oldest=${encodeURIComponent(oldest)}&inclusive=true` : '';
+  const url = `https://slack.com/api/conversations.replies?channel=${encodeURIComponent(channel)}&ts=${encodeURIComponent(ts)}&limit=200${oldestParam}`;
   try {
     const res = await fetch(url, { headers: { Authorization: `Bearer ${SLACK_USER_TOKEN}` } });
     const body = await res.json();
@@ -901,14 +908,17 @@ async function scanAutoResolve(store, config) {
     .filter((key) => key && !resolveReads.has(key));
   // 只看 thread：不在 thread 里的私聊没有"thread 里的回复"。
   const items = store.awaitingOwner().filter((item) => item.conversation === `${item.channel}:${item.thread_ts}` && reads(item).length);
-  for (const [, group] of byConversation(items)) {
+  for (const [conversation, group] of byConversation(items)) {
     for (const item of group) for (const key of reads(item)) resolveReads.add(key);
     const { channel, thread_ts: threadTs } = group[0];
-    const messages = await threadMessages(channel, threadTs);
-    if (!messages) {
+    const isSelfDm = SELF_DM_CHANNELS.has(channel);
+    const fromTs = isSelfDm ? String(store.selfHandoverStart(conversation) ?? group[0].message_ts) : null;
+    const rawMessages = await threadMessages(channel, threadTs, fromTs);
+    if (!rawMessages) {
       console.error('[bridge] Auto-resolve error:', 'SLACK_REPLIES_FAILED');
       continue;
     }
+    const messages = isSelfDm ? rawMessages.filter((m) => Number(m.ts) >= Number(fromTs)) : rawMessages;
     let open = group;
     for (const msg of messages) {
       const resolved = resolveWith(store, open, msg, config.autoResolve);
@@ -957,7 +967,7 @@ async function scanGuard(store) {
   for (const r of await g.check()) {
     if (r.result === 'restored') {
       await alertOwner(`GUARD_DRIFT:${r.target}:${now()}`,
-        `线上的${r.label}被直接改过，没有走同步${r.guardTouched ? '，受保护的部分也变了' : ''}。已经恢复成上次同步的版本${r.commit ? `（commit ${r.commit.slice(0, 7)}）` : ''}；被改的那份存在 Mac 的 ~/.siri/slack-bridge/guard-drift/ 里。`);
+        `线上的${r.label}被直接改过，没有走同步${r.guardTouched ? '，受保护的部分也变了' : ''}。已经恢复成上次同步的版本${r.commit ? `（commit ${r.commit.slice(0, 7)}）` : ''}；被改的那份存在本机运行目录的 guard-drift/ 里。`);
     } else if (r.result === 'restore_failed') {
       await alertOwner(`GUARD_RESTORE_FAILED:${r.target}`,
         `线上的${r.label}被直接改过${r.guardTouched ? '，受保护的部分也变了' : ''}，恢复没成功（${r.error}）。需要你看一下。`);
@@ -1195,6 +1205,6 @@ export async function main(argv = process.argv.slice(2), options = {}) {
   return bridge.start();
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1])) {
   process.exitCode = await main();
 }

@@ -89,9 +89,9 @@
 ### 方式 A：T3 Code 定时任务（推荐给常开 T3 Code 的用户）
 - 在 T3 Code 里为你的 `Brain` 项目新建定时任务（如工作日 `10:00`，选固定单 thread + 每次开新 session `freshSession: true`）。
 - 任务 prompt 必须包含完整闭环：
-  1. 开头运行 `node ~/Brain/scripts/brain-daily.mjs prepare --runner t3-code`，读取返回的 JSON（含 `status`、`report`、`upstream`、`before`）。若 `status` 为 `skipped` 直接停止，**不要**调 `finish`（避免误删正在运行实例的锁）。
+  1. 开头运行 `node ~/Brain/scripts/brain-daily.mjs prepare --runner t3-code`，读取返回的 JSON（含 `status`、`runId`、`report`、`upstream`、`before`）。若 `status` 为 `skipped` 直接停止，**不要**调 `finish`（避免误删正在运行实例的锁）。
   2. 拿到 `status: "ready"` 后，按 `~/Brain/AGENTS.md` + `system/operations/maintain.md` 执行增量整理，把报告写入 `prepare` 返回的 `report` 路径（若配置了本机授权说明文件，在 prompt 中一并读取）。
-  3. 本次 `ready` 运行结束前（无论成功失败），务必调用 `node ~/Brain/scripts/brain-daily.mjs finish --exit-code <0|1>` 写入 `~/.brain/daily/last-run.json` 并释放锁；手动验收时确认 `reportWritten: true`。
+  3. 本次 `ready` 运行结束前（无论成功失败），务必带本次 `runId` 调用 `node ~/Brain/scripts/brain-daily.mjs finish --exit-code <0|1> --run-id <runId>` 写入 `~/.brain/daily/last-run.json` 并释放锁；手动验收时确认 `reportWritten: true`。
 
 ### 方式 B：macOS `launchd` + 任意本机 Agent CLI
 - 在 `~/.brain/config.json` 的 `daily` 段**必须**补充 `agent`（方式 B/C 执行 `run` 时强制需要 `daily.agent.command`）：

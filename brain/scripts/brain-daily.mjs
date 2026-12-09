@@ -127,10 +127,21 @@ export async function prepareDaily({
   }
 }
 
-// 供外部调度器在结束时调用：补齐 finishedAt / exitCode / reportWritten 并仅在锁归属同一次运行时释放锁。
+// 供外部调度器在结束时调用：补齐 finishedAt / exitCode / reportWritten 并仅在锁归属同一次运行时写入与释放锁。
 export function finishDaily({ exitCode = 0, runId = null, dir = stateDir(), date = sgDate(), finishedAt = new Date().toISOString() } = {}) {
   fs.mkdirSync(dir, { recursive: true })
   const file = path.join(dir, 'last-run.json')
+  const lock = path.join(dir, 'lock')
+  const ownerFile = path.join(lock, 'owner.json')
+  let lockOwnerId = null
+  if (fs.existsSync(ownerFile)) {
+    try {
+      lockOwnerId = JSON.parse(fs.readFileSync(ownerFile, 'utf8'))?.runId || null
+    } catch {}
+  }
+  if (runId && lockOwnerId && lockOwnerId !== runId) {
+    return { runId, skipped: true, reason: 'LOCK_OWNED_BY_ANOTHER_RUN', activeRunId: lockOwnerId }
+  }
   let prev = {}
   if (fs.existsSync(file)) {
     try {
@@ -138,21 +149,22 @@ export function finishDaily({ exitCode = 0, runId = null, dir = stateDir(), date
       if (parsed && (!runId ? (!parsed.finishedAt || parsed.date === date) : parsed.runId === runId)) prev = parsed
     } catch {}
   }
+  if (runId && !prev.runId && fs.existsSync(file)) {
+    try {
+      const latest = JSON.parse(fs.readFileSync(file, 'utf8'))
+      if (latest?.runId && latest.runId !== runId) {
+        return { runId, skipped: true, reason: 'SUPERSEDED_BY_NEWER_RUN', activeRunId: latest.runId }
+      }
+    } catch {}
+  }
   const effectiveRunId = runId || prev.runId || null
   const effectiveDate = prev.date || date
   const report = prev.report || path.join(dir, 'reports', `${effectiveDate}.md`)
   const status = { ...prev, ...(effectiveRunId ? { runId: effectiveRunId } : {}), date: effectiveDate, report, finishedAt, exitCode, reportWritten: fs.existsSync(report) }
   fs.writeFileSync(file, `${JSON.stringify(status, null, 2)}\n`)
-  const lock = path.join(dir, 'lock')
-  const ownerFile = path.join(lock, 'owner.json')
-  let lockOwned = true
-  if (effectiveRunId && fs.existsSync(ownerFile)) {
-    try {
-      const current = JSON.parse(fs.readFileSync(ownerFile, 'utf8'))
-      if (current?.runId && current.runId !== effectiveRunId) lockOwned = false
-    } catch {}
+  if (!lockOwnerId || !effectiveRunId || lockOwnerId === effectiveRunId) {
+    fs.rmSync(lock, { recursive: true, force: true })
   }
-  if (lockOwned) fs.rmSync(lock, { recursive: true, force: true })
   return status
 }
 
