@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: brain/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Leak & secret scan
+        run: python3 tools/leak_scan.py
+      - name: Brain checks (install, test, lint, health)
+        working-directory: brain
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          node scripts/brain-lint.mjs
+          npm run -s health
+      - name: Runtime offline validation
+        run: python3 runtime/tools/test_offline.py

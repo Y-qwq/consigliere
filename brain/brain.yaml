@@ -1,0 +1,16 @@
+# 实例配置：初始化自己的 Brain 时把 owner.name、owner.attention 与 scopes 改成你的信息。
+# scripts/ 会读取本文件，无需修改脚本。
+version: 1
+owner:
+  name: Owner
+  attention: owner
+scopes:
+  - personal
+  - work
+live_source_types:
+  - slack
+  - jira
+  - linear
+  - feishu
+  - notion
+  - posthog

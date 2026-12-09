@@ -1,0 +1,32 @@
+# Brain 验收标准：scripts/brain-health.mjs 逐项对照。
+# hard：不满足即验收失败（退出码 1）；soft：偏离时告警，交给 Daily 报告与整理。
+# 阈值的修改权限见 AGENTS Ownership。
+version: 1
+hard:
+  lint_errors: 0 # 结构检查零错误
+  recall_hit_at_5: 0.9 # 回归用例中有记忆的问题，正确答案进入前 5 的比例
+  recall_negative_ok: 0.75 # Brain 里没有的问题，被判为"仅关联"的比例
+# 新实例模式：用例数低于下限时跳过对应硬门槛、仅作展示，满额自动启用硬门槛；lint_errors 始终为硬门槛。
+min_cases:
+  recall_hit_at_5: 10
+  recall_negative_ok: 5
+soft:
+  recall_mrr: 0.7 # 正确答案平均排名倒数
+  recall_temporal_hit_at_5: 0.8 # 时间类问题（当时 / 后来 / 哪天）正确答案进入前 5 的比例
+  recall_multi_at_5: 0.7 # 跨页问题里，需要的每一页被想起的平均比例
+  qa_accuracy: 0.9 # 端到端问答：只靠 Brain 的 Agent 答对的比例（scripts/brain-qa.mjs 记录）
+  qa_age_days: 100 # 距上次端到端问答的天数；按季度跑一次，超过即到期
+  recall_ms_p95: 500 # 单次检索耗时（不含首次载入）
+  boot_kb: 4 # 每个 session 常驻读入的自我模型
+  expand_kb: 8 # 检索命中后，首条结果需要展开阅读的平均大小
+  view_kb: 16 # 全局视图大小
+  stale_ratio: 0.35 # 未结束且未休眠的现场中证据过期的比例
+  needs_owner: 12 # 标为需要 owner 关注的未结束现场数
+  overdue: 0 # 已过截止日期仍未结束的现场
+  status_accuracy: 0.9 # 未结束现场里对 PR 状态的说法与 GitHub 一致的比例（scripts/brain-accuracy.mjs 记录）
+  unconsolidated_sources: 5 # 近 30 天登记、既没被任何记忆引用、也没审阅标 history_only 的出处
+  oversized_bullets: 0 # 现场里单条叙述超过 300 字的 bullet（不计链接）
+  oversized_scenes: 0 # 正文超过 6000 字且未声明 budget_chars 的现场
+  oversized_notes: 0 # 正文超过 8000 字且未声明 budget_chars 的经验
+  open_without_next: 0 # 未结束却没有"下一步"的现场
+  long_summaries: 0 # 超过 100 字的 summary

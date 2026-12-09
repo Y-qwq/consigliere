@@ -1,0 +1,883 @@
+// 助理找 Owner 的通道：Slack 里助理 bot 与 Owner 的私聊（下称 bot 私聊）。
+// config.json 的 ledger.ownerChannel 为 "slack_bot"、secrets.json 里有 SLACK_BOT_TOKEN 时才启用；没启用时一律不发，返回 reason: 'off'。
+// bridge 与命令行共用：等 Owner 确认或处理的事、办完的事、提醒、每日简报、故障告警都从这里发出。
+// 关于某件事的通知记在账本的 notices 表里：主楼维持最新状态卡与操作按钮，thread 内按时间只增不改，保留完整历史。
+// Owner 在通知下面回复或点击主楼按钮，bridge 据此把动作归到那件事所在的对话。
+
+// 发出前检查的密钥与凭据格式，与 tools/secret_scan.py 的规则一致，另加 Slack 的 app token。
+const SECRET_PATTERNS = [
+  ['private-key', /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/],
+  ['slack-token', /\bxox[baprs]-[A-Za-z0-9-]{16,}/],
+  ['slack-app-token', /\bxapp-[A-Za-z0-9-]{16,}/],
+  ['github-token', /\b(?:gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{30,})/],
+  ['provider-token', /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{24,}/],
+  ['aws-access-key', /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/],
+  ['slack-webhook', /https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/]+/],
+  ['jwt', /\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/],
+  ['bearer-literal', /Bearer [A-Za-z0-9_.-]{30,}/],
+  ['credential-url', /https?:\/\/[^\s/"':]+:[^\s/"'@]+@[^\s/"']+/],
+];
+export function findSecret(text) {
+  for (const [rule, pattern] of SECRET_PATTERNS) if (pattern.test(text || '')) return rule;
+  return null;
+}
+
+export const OWNER_CHANNEL = 'slack_bot';
+const LIST_LIMIT = 15;
+const WITHHELD_TEXT = '（这里的内容像有密钥或凭据，没有发出；请看原消息或 Multica 任务）';
+
+// 发给 Owner 的消息都用标准 Markdown 写，作为 markdown_text 或 markdown block 交给 Slack 解析。
+// Slack 对单个 markdown block / markdown_text 的上限是 12,000 字符，超出的截断并注明。
+export const MARKDOWN_LIMIT = 12000;
+// 主动发到 bot 私聊主楼的正文超过此阈值时，必须显式提供 --summary（主楼只发摘要，完整内容沉进 thread，防刷屏）。
+export const TOP_LEVEL_INLINE_LIMIT = 300;
+export const TOP_LEVEL_INLINE_MAX_LINES = 5;
+export function isLongForTopLevel(text) {
+  const s = String(text ?? '').trim();
+  return s.length > TOP_LEVEL_INLINE_LIMIT || s.split('\n').length > TOP_LEVEL_INLINE_MAX_LINES;
+}
+const fitMarkdown = (text) => (text.length <= MARKDOWN_LIMIT - 50 ? text : `${text.slice(0, MARKDOWN_LIMIT - 50)}\n\n…（太长，后面省略）`);
+const oneLine = (s, max = 140) => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+};
+// 摘要、依据是助理写的；像有凭据就不发原文。
+const safeText = (s) => (findSecret(s) ? WITHHELD_TEXT : String(s ?? ''));
+// 顶层通知兜底纯文本，保持在 Slack chat.update 4,000 字节上限之下。
+const fallbackText = (text) => {
+  const line = String(text ?? '').split('\n')[0].replace(/\*\*/g, '').trim();
+  return oneLine(line || '助理通知', 180);
+};
+
+// 超长正文按段落/换行/空格切分，供 thread 续发。
+function splitMarkdown(text, limit = MARKDOWN_LIMIT - 200) {
+  if (text.length <= limit) return [text];
+  const chunks = [];
+  let rest = text;
+  while (rest.length > limit) {
+    const slice = rest.slice(0, limit);
+    let cut = slice.lastIndexOf('\n\n');
+    if (cut < limit * 0.3) cut = slice.lastIndexOf('\n');
+    if (cut < limit * 0.3) cut = slice.lastIndexOf(' ');
+    if (cut <= 0) cut = limit;
+    const head = rest.slice(0, cut).trimEnd();
+    if (head) chunks.push(head);
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+// 通知第一行是"图标 状态｜主题"，Slack 的消息列表预览显示的就是这一行，Owner 据此分辨是哪件事（Owner 2026-11-17）。
+const HEADS = {
+  approval: '🟡 等你确认',
+  owner: '🔴 交给你处理',
+  withheld: '🔴 回复像有密钥或凭据，没有发出，交给你处理',
+  done: '✅ 办完了',
+  note: '💬 助理有事找你',
+};
+const REMIND_HEADS = {
+  awaiting_approval: '⏰ 提醒：还在等你确认',
+  awaiting_owner: '⏰ 提醒：还在等你处理',
+  new: '⏰ 提醒：叫了助理两次都没有结局，需要你看一下',
+};
+// 正文前的小标题：等确认的是方案，交给 Owner 的是要他处理的事，办完的是结果。
+const BODY_LABELS = { approval: '方案', owner: '要你处理', done: '结果', awaiting_approval: '方案', awaiting_owner: '要你处理' };
+
+// 主楼状态卡按事情现在的状态生成的样子：只维持最新状态与一句短摘要，不覆盖 thread 里的历史解释。
+function stateOf(item) {
+  if (item.status === 'awaiting_approval') return { head: '🟡 等你确认', label: '方案', body: item.summary };
+  if (item.status === 'awaiting_owner') return { head: '🔴 交给你处理', label: '要你处理', body: item.summary };
+  if (item.status === 'awaiting_requester') return { head: '❓ 在等请求方回答', label: '问了', body: item.question };
+  if (item.status === 'in_progress') return { head: item.approved_at != null ? '🔵 已确认，在办' : '🔵 在办', label: '方案', body: item.summary };
+  if (item.status === 'done') return { head: '✅ 已办完', label: '结果', body: item.evidence || item.summary };
+  if (item.status === 'stopped') return { head: '⚪ 已停', label: '停在', body: item.evidence };
+  return null;
+}
+
+// Slack 原生 agent 会话（Agents 页签的会话列表、"Working…" 状态）：一件事在 bot 私聊里的那个 thread 就是一个会话。
+// 等 Owner 拍板（含助理在 bot 私聊里追问他）是 suspended；助理在办是 processing（Slack 1 小时没刷新自动回 active）；
+// 办完、叫停或在等别人回答是 active，不用 closed：Owner 在 thread 里再说话时这件事还要接着办。
+export function sessionStatusOf(item, ownerId) {
+  if (!item) return null;
+  if (item.status === 'new' || item.status === 'in_progress') return 'processing';
+  if (item.status === 'awaiting_approval' || item.status === 'awaiting_owner') return 'suspended';
+  if (item.status === 'awaiting_requester') return item.requester === ownerId ? 'suspended' : 'active';
+  if (item.status === 'done' || item.status === 'stopped') return 'active';
+  return null;
+}
+
+// 频道 thread 也可以是 agent 会话，频道里的人都看得到它的状态和标题（Owner 2026-12-02：不限频道）。
+// 只在助理在那个 thread 里看得见地干活时建：自动档、Owner 当场交办（bot 加了 :eyes:），或已经用 bot 身份回过话。
+// 私聊（D…）里 bot 不在，不建。
+export function channelSessionEligible(item) {
+  return Boolean(item && item.channel && !item.channel.startsWith('D') && item.thread_ts
+    && (item.outcome === 'auto' || item.entry === 'self' || item.reply_as === 'bot'));
+}
+// 频道里看到的状态：在办 processing；在等请求方回答 suspended（就是在等 thread 里的人）；
+// 等 Owner 确认或处理是他私下的事，频道里只显示空闲，不把"等 Owner"公开出去。
+export function channelSessionStatusOf(item) {
+  if (!item) return null;
+  if (item.status === 'new' || item.status === 'in_progress') return 'processing';
+  if (item.status === 'awaiting_requester') return 'suspended';
+  if (['awaiting_approval', 'awaiting_owner', 'done', 'stopped'].includes(item.status)) return 'active';
+  return null;
+}
+
+// 同一个会话里几件事的状态取最需要注意的一个，与 Slack 自己合并会话状态的优先级一致。
+const SESSION_PRIORITY = ['suspended', 'processing', 'active'];
+
+// 主楼交互按钮：仅在等 Owner 决策或处理时显示；进入在办/终态后自动移除。
+function button(text, actionId, value, style = null) {
+  return {
+    type: 'button',
+    text: { type: 'plain_text', text, emoji: true },
+    action_id: actionId,
+    value: String(value),
+    ...(style ? { style } : {}),
+  };
+}
+
+export function buttonsForItem(item, assistantName = '助理') {
+  if (!item) return [];
+  if (item.status === 'awaiting_approval') {
+    return [
+      button('✅ 批准', 'item_approve', item.id, 'primary'),
+      button('✏️ 补充/改方案', 'item_revise', item.id),
+      button('🙋 我来手动办', 'item_takeover', item.id),
+      button('❌ 拒绝', 'item_reject', item.id, 'danger'),
+    ];
+  }
+  if (item.status === 'awaiting_owner') {
+    const name = oneLine(assistantName || '助理', 20);
+    return [
+      button('✅ 我已办完', 'item_resolve', item.id, 'primary'),
+      button(`🤖 交给 ${name} 办`, 'item_delegate', item.id),
+      button(`✏️ 补充并交给 ${name}`, 'item_revise', item.id),
+      button('⚪ 不用处理', 'item_stop', item.id),
+    ];
+  }
+  return [];
+}
+
+const PLAN_STATUSES = new Set(['pending', 'in_progress', 'complete', 'error']);
+const PLAN_MAX_TASKS = 50;
+
+function extractRichText(node, out) {
+  if (!node || typeof node !== 'object') return;
+  if (typeof node.text === 'string') out.push(node.text);
+  if (typeof node.url === 'string') out.push(node.url);
+  if (Array.isArray(node.elements)) {
+    for (const child of node.elements) extractRichText(child, out);
+  }
+}
+
+// 构造 Slack 原生 Block Kit `plan` 块（type: "plan"，无需额外权限或回调）。
+// 每次更新换一个新的 block_id 避免客户端缓存不重绘；同时汇总全部文本供出站密钥扫描。
+export function buildPlanBlock(input, { blockId = null } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { error: 'INVALID_PLAN', detail: 'plan must be a JSON object' };
+  }
+  const title = typeof input.title === 'string' ? input.title.trim() : '';
+  if (!title || title.length > 200) {
+    return { error: 'INVALID_PLAN', detail: 'title must be a non-empty string (<= 200 chars)' };
+  }
+  if (!Array.isArray(input.tasks) || input.tasks.length === 0 || input.tasks.length > PLAN_MAX_TASKS) {
+    return { error: 'INVALID_PLAN', detail: `tasks must be an array of 1..${PLAN_MAX_TASKS} items` };
+  }
+  const seenIds = new Set();
+  const tasks = [];
+  const scanParts = [title];
+  for (let i = 0; i < input.tasks.length; i++) {
+    const raw = input.tasks[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { error: 'INVALID_PLAN', detail: `tasks[${i}] must be an object` };
+    }
+    const taskId = typeof raw.task_id === 'string' ? raw.task_id.trim() : '';
+    const taskTitle = typeof raw.title === 'string' ? raw.title.trim() : '';
+    const status = typeof raw.status === 'string' ? raw.status.trim() : '';
+    if (!taskId) return { error: 'INVALID_PLAN', detail: `tasks[${i}].task_id is required` };
+    if (seenIds.has(taskId)) return { error: 'INVALID_PLAN', detail: `duplicate task_id: ${taskId}` };
+    seenIds.add(taskId);
+    if (!taskTitle) return { error: 'INVALID_PLAN', detail: `tasks[${i}].title is required` };
+    if (!PLAN_STATUSES.has(status)) {
+      return { error: 'INVALID_PLAN', detail: `tasks[${i}].status must be one of pending|in_progress|complete|error` };
+    }
+    scanParts.push(taskTitle);
+    const task = { task_id: taskId, title: taskTitle, status };
+    if (raw.sources !== undefined) {
+      if (!Array.isArray(raw.sources)) return { error: 'INVALID_PLAN', detail: `tasks[${i}].sources must be an array` };
+      const sources = [];
+      for (let j = 0; j < raw.sources.length; j++) {
+        const src = raw.sources[j];
+        const url = typeof src?.url === 'string' ? src.url.trim() : '';
+        const text = typeof src?.text === 'string' ? src.text.trim() : '';
+        if (!/^https?:\/\//.test(url) || !text) {
+          return { error: 'INVALID_PLAN', detail: `tasks[${i}].sources[${j}] requires http(s) url and non-empty text` };
+        }
+        sources.push({ type: 'url', url, text });
+        scanParts.push(text, url);
+      }
+      if (sources.length) task.sources = sources;
+    }
+    if (raw.output !== undefined && raw.output !== null) {
+      if (typeof raw.output === 'string') {
+        const outText = raw.output.trim();
+        if (outText) {
+          task.output = {
+            type: 'rich_text',
+            elements: [{ type: 'rich_text_section', elements: [{ type: 'text', text: outText }] }],
+          };
+          scanParts.push(outText);
+        }
+      } else if (typeof raw.output === 'object' && raw.output.type === 'rich_text' && Array.isArray(raw.output.elements)) {
+        task.output = raw.output;
+        extractRichText(raw.output, scanParts);
+      } else {
+        return { error: 'INVALID_PLAN', detail: `tasks[${i}].output must be a string or rich_text object` };
+      }
+    }
+    tasks.push(task);
+  }
+  const id = blockId || `plan_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const block = { type: 'plan', block_id: id, title, tasks };
+  return {
+    block,
+    textForSecretScan: `${scanParts.join('\n')}\n${JSON.stringify(block)}`,
+  };
+}
+
+export function guardActionBlocks(requestId, text) {
+  return [
+    { type: 'markdown', text: fitMarkdown(text) },
+    {
+      type: 'actions',
+      block_id: `guard_${requestId}`,
+      elements: [
+        button('✅ 批准', 'guard_approve', requestId, 'primary'),
+        button('❌ 拒绝', 'guard_reject', requestId, 'danger'),
+      ],
+    },
+  ];
+}
+
+export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerName = 'the owner', assistantName = '助理', getStore, isEnabled, isSessionsEnabled = () => false }) {
+  let knownChannel = null;
+  const enabled = () => Boolean(botToken) && Boolean(isEnabled());
+
+  async function api(token, method, body) {
+    const res = await fetch(`https://slack.com/api/${method}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(body),
+    });
+    return res.json();
+  }
+  const botApi = (method, body) => api(botToken, method, body);
+
+  // bot 私聊的频道。第一次用 conversations.open 打开，之后从账本里读。
+  async function channel() {
+    if (knownChannel) return knownChannel;
+    const store = getStore();
+    const saved = store?.getMeta('owner_bot_channel');
+    if (saved) return (knownChannel = saved);
+    const res = await botApi('conversations.open', { users: ownerId });
+    const id = res.ok ? res.channel?.id : null;
+    if (!id) return null;
+    knownChannel = id;
+    try { store?.setMeta('owner_bot_channel', id); } catch {}
+    return id;
+  }
+
+  // 只读查询用表单方式调用；出错返回 null，通知照发，只是少一点信息。
+  async function read(token, method, params) {
+    if (!token) return null;
+    try {
+      const res = await fetch(`https://slack.com/api/${method}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' },
+        body: new URLSearchParams(params).toString(),
+      });
+      const data = await res.json();
+      return data.ok ? data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // 原消息的链接用 Owner 的身份取：bot 不在那些频道里。取不到就不带链接。
+  async function link(item) {
+    const data = await read(userToken, 'chat.getPermalink', { channel: item.channel, message_ts: item.message_ts });
+    return data?.permalink || null;
+  }
+
+  // 通知第二行的来源：谁、在哪。人名用 Owner 的身份查；频道名由 bot 查（公开频道它看得见），查不到就不写。
+  async function source(item) {
+    const user = item.requester ? await read(userToken, 'users.info', { user: item.requester }) : null;
+    const who = user?.user ? (user.user.real_name || user.user.name || null) : null;
+    let where = null;
+    if (item.channel.startsWith('D')) where = '私聊';
+    else {
+      const info = await read(botToken, 'conversations.info', { channel: item.channel });
+      const c = info?.channel;
+      if (c) where = c.is_mpim ? '多人私聊' : c.name ? `#${c.name}` : null;
+    }
+    return { who, where };
+  }
+
+  async function post(text, { threadTs = null, itemId = null, kind = null, blocks = null, mentionOwner = false } = {}) {
+    if (!enabled()) return { sent: false, reason: 'off' };
+    if (findSecret(text)) return { sent: false, reason: 'SECRET_PATTERN' };
+    let ch, res;
+    try {
+      ch = await channel();
+      if (!ch) return { sent: false, reason: 'OWNER_CHANNEL_UNAVAILABLE' };
+      const shouldMention = Boolean(mentionOwner && ownerId);
+      // Slack 的 type:"markdown" block 不保证解析 <@U...> 为真正触发通知的 mention，
+      // 需用 mrkdwn section block 显式 @ Owner；放在正文末尾保持首行预览仍是状态标题。
+      const effectiveBlocks = blocks
+        ? blocks
+        : shouldMention
+          ? [{ type: 'markdown', text: fitMarkdown(text) }, { type: 'section', text: { type: 'mrkdwn', text: `<@${ownerId}>` } }]
+          : null;
+      const topText = shouldMention ? `${fallbackText(text)} <@${ownerId}>` : fallbackText(text);
+      const payload = effectiveBlocks
+        ? { channel: ch, text: topText, blocks: effectiveBlocks, ...(threadTs ? { thread_ts: threadTs } : {}), unfurl_links: false, unfurl_media: false }
+        : { channel: ch, markdown_text: fitMarkdown(text), ...(threadTs ? { thread_ts: threadTs } : {}), unfurl_links: false, unfurl_media: false };
+      res = await botApi('chat.postMessage', payload);
+    } catch {
+      return { sent: false, reason: 'SLACK_POST_FAILED' };
+    }
+    if (!res.ok || !res.ts) return { sent: false, reason: res.error || 'SLACK_POST_FAILED' };
+    if (itemId != null) {
+      try { getStore()?.recordNotice(ch, res.ts, threadTs || res.ts, itemId, kind); } catch {}
+    }
+    return { sent: true, channel: ch, ts: res.ts };
+  }
+
+  async function updateMessage(ch, ts, text, { blocks = null } = {}) {
+    if (!enabled()) return { updated: false, reason: 'off' };
+    if (findSecret(text)) return { updated: false, reason: 'SECRET_PATTERN' };
+    let res;
+    try {
+      const payload = blocks
+        ? { channel: ch, ts, text: fallbackText(text), blocks }
+        : { channel: ch, ts, text: fallbackText(text), blocks: [{ type: 'markdown', text: fitMarkdown(text) }] };
+      res = await botApi('chat.update', payload);
+    } catch {
+      return { updated: false, reason: 'SLACK_UPDATE_FAILED' };
+    }
+    return res.ok ? { updated: true } : { updated: false, reason: res.error || 'SLACK_UPDATE_FAILED' };
+  }
+
+  // 主楼极简状态卡：第 1 行"图标 状态｜主题"，第 2 行"谁 · 在哪 · #编号 · 原消息"，第 3 行可选一句话摘要。
+  // 正文完整解释发在 thread 第 1 条，后续只增不改，避免状态更新覆盖掉历史上下文。
+  async function composeSummary(item, { head, label, body }) {
+    const from = await source(item);
+    const place = [from.who, from.where].filter(Boolean).join(' · ');
+    const topic = oneLine(item.topic || place || item.summary || '', 60);
+    const url = await link(item);
+    const waiting = ['awaiting_approval', 'awaiting_owner'].includes(item.status);
+    const spoke = waiting && Number(getStore()?.getMeta(`owner_spoke:${item.conversation}`)) >= item.arrived_at ? '原 thread 已回复' : null;
+    const muted = item.reminded && waiting ? '已静音提醒' : null;
+    const meta = [place, `#${item.id}`, spoke, muted, url ? `[原消息](${url})` : null].filter(Boolean).join(' · ');
+    const lines = [`**${head}${topic ? `｜${safeText(topic)}` : ''}**`, meta];
+    if (body) {
+      const snippet = oneLine(safeText(body), 120);
+      lines.push(label ? `**${label}**：${snippet}` : snippet);
+    }
+    return lines.join('\n');
+  }
+
+  function storedPlanBlock(itemId) {
+    const raw = getStore()?.getMeta(`item_plan:${itemId}`);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      const built = buildPlanBlock(parsed);
+      return built.error ? null : built.block;
+    } catch {
+      return null;
+    }
+  }
+
+  function summaryBlocks(item, summaryText) {
+    const buttons = buttonsForItem(item, assistantName);
+    const planBlock = storedPlanBlock(item.id);
+    const blocks = [{ type: 'markdown', text: fitMarkdown(summaryText) }];
+    if (planBlock) blocks.push(planBlock);
+    if (buttons.length) blocks.push({ type: 'actions', block_id: `item_${item.id}`, elements: buttons });
+    return blocks;
+  }
+
+  // thread 内不可变详情消息：保留完整正文，永不原地 edit。
+  function composeDetail({ head, label, body }) {
+    const lines = [`**${head}**`];
+    if (body) lines.push('', label ? `**${label}**：${safeText(body)}` : safeText(body));
+    return lines.join('\n');
+  }
+
+  // 完整通知格式（用于 bot 私聊内回复和私发给 Owner 的交付内容）。
+  async function compose(item, { head, label, body }, inBotDm) {
+    const from = inBotDm ? { who: null, where: null } : await source(item);
+    const place = [from.who, from.where].filter(Boolean).join(' · ');
+    const topic = oneLine(item.topic || place || item.summary || '', 60);
+    const lines = [`**${head}${topic ? `｜${safeText(topic)}` : ''}**`, [place, `#${item.id}`].filter(Boolean).join(' · ')];
+    if (body) lines.push('', label ? `**${label}**：${safeText(body)}` : safeText(body));
+    if (!inBotDm) {
+      const url = await link(item);
+      if (url) lines.push(`[原消息](${url})`);
+    }
+    return lines.join('\n');
+  }
+
+  // 关于一件事的通知：
+  // - bot 私聊里交办的事：直接发在那个 thread 里。
+  // - 其它事：首次通知发极简主楼状态卡（含按钮），并立刻把完整正文发进主楼 thread 第 1 条；
+  //   之后关于这件事的通知（提醒、追问、结果、转人工等）一律追加在主楼 thread 里，不刷主楼。
+  async function notifyItem(item, kind, text = null) {
+    if (!enabled()) return { sent: false, reason: 'off' };
+    let ch;
+    try { ch = await channel(); } catch { ch = null; }
+    if (!ch) return { sent: false, reason: 'OWNER_CHANNEL_UNAVAILABLE' };
+    const inBotDm = item.channel === ch;
+    // bot 私聊里交办的事，结果已经由 bot 回在那个 thread 里。
+    if (kind === 'done' && inBotDm) return { sent: false, reason: 'not_needed' };
+    // 这件事来了之后 Owner 自己在那个对话里说过话：他就在那里协作，办完了不用再私聊告诉他（bridge 记的 owner_spoke）。
+    if (kind === 'done' && Number(getStore()?.getMeta(`owner_spoke:${item.conversation}`)) >= item.arrived_at) return { sent: false, reason: 'not_needed' };
+    const head = kind === 'remind' ? (REMIND_HEADS[item.status] || '⏰ 提醒') : HEADS[kind];
+    const body = kind === 'note' ? text : kind === 'done' ? (item.evidence || item.summary) : kind === 'withheld' ? null : item.summary;
+    const label = BODY_LABELS[kind === 'remind' ? item.status : kind];
+    if (inBotDm) {
+      return post(await compose(item, { head, label, body }, true), { threadTs: item.thread_ts, itemId: item.id, kind, mentionOwner: kind === 'remind' });
+    }
+    const existing = getStore()?.noticeThread(item.id);
+    if (existing?.thread_ts) {
+      // Bot 发起的主楼若 Owner 从未回复过 thread，Slack 不会推送普通 thread 回复，必须显式 @ Owner。
+      return post(composeDetail({ head, label, body }), { threadTs: existing.thread_ts, itemId: item.id, kind, mentionOwner: true });
+    }
+    const summaryText = await composeSummary(item, { head, label, body });
+    const headRes = await post(summaryText, { itemId: item.id, kind, blocks: summaryBlocks(item, summaryText) });
+    if (!headRes.sent) return headRes;
+    if (body) {
+      // 完整说明追加到 thread 第 1 条，后续状态变更只改主楼，不丢失当时解释。
+      const detail = composeDetail({ head, label, body });
+      for (const chunk of splitMarkdown(detail)) {
+        await post(chunk, { threadTs: headRes.ts, itemId: item.id, kind: `${kind}_detail` });
+      }
+    }
+    return headRes;
+  }
+
+  // Owner 要求私发给他的结果：作为 bot 私聊里新的一条发出，第一行"📩 私发给你｜主题"，带原消息的来源和链接。
+  // 记成这件事的通知（kind private），Owner 在下面回复就回到这件事所在的对话；状态变了也不改写它。
+  // 传入 summary 或正文偏长时，主楼只发极简摘要，完整正文按段发进该主楼的 thread，避免刷屏。
+  async function privateText(item, body) {
+    return compose(item, { head: '📩 私发给你', label: null, body }, false);
+  }
+  async function privateHeadText(item, summary) {
+    const from = await source(item);
+    const place = [from.who, from.where].filter(Boolean).join(' · ');
+    const topic = oneLine(item.topic || place || item.summary || '', 60);
+    const url = await link(item);
+    const meta = [place, `#${item.id}`, url ? `[原消息](${url})` : null].filter(Boolean).join(' · ');
+    const lines = [`**📩 私发给你${topic ? `｜${safeText(topic)}` : ''}**`, meta];
+    if (summary) lines.push(safeText(summary));
+    return lines.join('\n');
+  }
+  async function postPrivateHead(item, summary) {
+    return post(await privateHeadText(item, summary), { itemId: item.id, kind: 'private' });
+  }
+  async function sendPrivately(item, body, { summary = null } = {}) {
+    const cleanSummary = summary ? String(summary).trim() : null;
+    if (cleanSummary && findSecret(cleanSummary)) return { sent: false, reason: 'SECRET_PATTERN' };
+    if (findSecret(body)) return { sent: false, reason: 'SECRET_PATTERN' };
+    if (!cleanSummary && isLongForTopLevel(body)) return { sent: false, reason: 'SUMMARY_REQUIRED' };
+    if (!cleanSummary) {
+      return post(await privateText(item, body), { itemId: item.id, kind: 'private' });
+    }
+    const headRes = await postPrivateHead(item, cleanSummary);
+    if (!headRes.sent) return headRes;
+    const detailTs = [];
+    for (const chunk of splitMarkdown(body)) {
+      const part = await post(chunk, { threadTs: headRes.ts, itemId: item.id, kind: 'private_detail' });
+      if (!part.sent) return { ...headRes, detailTs, detailError: part.reason };
+      detailTs.push(part.ts);
+    }
+    return { ...headRes, detailTs };
+  }
+
+  // 把事项状态同步成 Slack agent 会话（没有就由 setStatus 建出来）：
+  // - bot 私聊里它的那个 thread（Owner 自己看的列表）；
+  // - 助理在频道 thread 里看得见地干活时，那个频道 thread（频道里的人都看得到，口径见 channelSessionStatusOf）。
+  // config.json 的 ledger.agentSessions 为 true 时才做。这是附带的展示：做不成只返回原因，不影响通知和记账。
+  async function syncSession(item) {
+    if (!enabled() || !isSessionsEnabled()) return { synced: false, reason: 'off' };
+    let ch = null;
+    try { ch = await channel(); } catch {}
+    const targets = [];
+    // bot 私聊里交办的事，会话就是 Owner 说话的那个 thread；别的事是它的主楼通知 thread，还没通知过就不建。
+    const ownerThread = ch ? (item.channel === ch ? item.thread_ts : getStore()?.noticeThread(item.id)?.thread_ts) : null;
+    if (ownerThread) {
+      targets.push({ channel: ch, threadTs: ownerThread, statusOf: (i) => sessionStatusOf(i, ownerId), counts: () => true, placeholder: true });
+    }
+    if (item.channel !== ch && channelSessionEligible(item)) {
+      targets.push({ channel: item.channel, threadTs: item.thread_ts, statusOf: channelSessionStatusOf, counts: channelSessionEligible, placeholder: false });
+    }
+    let result = { synced: false, reason: 'not_needed' };
+    for (const target of targets) {
+      const res = await syncThread(item, target);
+      // bot 不在那个频道：这个频道不显示会话，不算失败。
+      if (!res.synced && ['not_in_channel', 'channel_not_found', 'not_authorized'].includes(res.reason) && target.channel !== ch) continue;
+      if (!res.synced && res.reason !== 'not_needed') return res;
+      if (res.synced) result = res;
+    }
+    return result;
+  }
+
+  // 一个 thread 就是一个会话，里面可能挂着几件事（同一 thread 里接着交办、在通知下回复、频道里多次 @Owner）：
+  // 状态取最需要注意的那件（等人 > 在办 > 空闲），标题跟着 thread 里的第一件事走，不随后来的事来回改。
+  async function syncThread(item, { channel: ch, threadTs, statusOf, counts, placeholder }) {
+    if (!statusOf(item)) return { synced: false, reason: 'not_needed' };
+    try {
+      const siblings = (getStore()?.threadItems?.(ch, threadTs) || []).filter(counts);
+      const items = siblings.some((i) => i.id === item.id) ? siblings.map((i) => (i.id === item.id ? item : i)) : [...siblings, item];
+      const statuses = items.map(statusOf);
+      const status = SESSION_PRIORITY.find((s) => statuses.includes(s));
+      const first = items.reduce((a, b) => (a.id <= b.id ? a : b));
+      // bot 私聊里先用摘要或编号占位；频道里只用主题（摘要是写给 Owner 的，编号对别人没意义），没有主题时不带标题，由 Slack 显示默认名。
+      // Slack 不收标题里的 `#`：建会话时开头的被去掉、中间的变成 `_`，改名时直接报 invalid_name。发出去前统一去掉。
+      const sessionTitle = (t) => oneLine(safeText(t).replace(/#/g, ''), 60).trim() || null;
+      const fallbacks = placeholder ? [String(first.id), sessionTitle(first.summary || String(first.id))] : [];
+      const title = first.topic ? sessionTitle(first.topic) : fallbacks.at(-1) ?? null;
+      const res = await botApi('agents.sessions.setStatus', {
+        channel_id: ch, thread_ts: threadTs, status, ...(title ? { title } : {}), initiator_user_id: ownerId,
+      });
+      if (!res.ok) return { synced: false, reason: res.error || 'SLACK_SESSION_FAILED' };
+      // title 只在建会话时生效。建的时候还没有主题、先占位或没带标题的，等助理定了主题再改名一次；
+      // 其它标题（已经是主题，别的 agent 起的，或有人在 Slack 里改过的）不动。
+      // 之前带 `#` 建的会话（`#859` 存成 `859`，`a #1` 存成 `a _1`）：比对时按 Slack 的改法还原，
+      // 还原后就是这个主题的，说明是我们自己的标题被 Slack 改坏了，也改成干净的。
+      const norm = (t) => String(t ?? '').replace(/(^|\s)[#_]/g, '$1').replace(/#/g, '').replace(/\s+/g, ' ').trim();
+      const ours = !norm(res.title) || norm(res.title) === norm(title) || fallbacks.some((f) => norm(f) === norm(res.title));
+      if (first.topic && title && res.title !== title && ours) {
+        const renamed = await botApi('agents.sessions.rename', { channel_id: ch, thread_ts: threadTs, title });
+        if (!renamed.ok) return { synced: true, status, reason: renamed.error || 'SLACK_SESSION_RENAME_FAILED' };
+      }
+      return { synced: true, status };
+    } catch {
+      return { synced: false, reason: 'SLACK_SESSION_FAILED' };
+    }
+  }
+
+  // 事情的状态变了：只更新主楼状态卡（含按钮），不动 thread 里的历史消息。
+  // skipTs 是这次刚发出的主楼，刚发的就是现在的样子，不用再改。
+  async function refreshHead(item, { skipTs = null } = {}) {
+    if (!enabled()) return { updated: false, reason: 'off' };
+    // 每次状态变化都会走到这里（item-cli 的 mark-item、按钮回调、自动结单），会话状态在这里一起跟上。
+    await syncSession(item);
+    const notice = getStore()?.headNotice(item.id);
+    const state = stateOf(item);
+    if (!notice || !state || notice.ts === skipTs) return { updated: false, reason: 'not_needed' };
+    const summaryText = await composeSummary(item, state);
+    return updateMessage(notice.channel, notice.ts, summaryText, { blocks: summaryBlocks(item, summaryText) });
+  }
+
+  // 往事项主楼的 thread 追加一条不可变记录（如 Owner 点击按钮批准/拒绝及原因）。没有主楼时跳过。
+  async function postThreadNote(item, text, kind = 'action') {
+    if (!enabled()) return { sent: false, reason: 'off' };
+    const thread = getStore()?.noticeThread(item.id);
+    if (!thread?.thread_ts) return { sent: false, reason: 'not_needed' };
+    return post(text, { threadTs: thread.thread_ts, itemId: item.id, kind });
+  }
+
+  // 拒绝半自动确认时的可选原因弹窗：直接提交即拒绝，填写原因后一并记入 thread 留痕。
+  async function openRejectModal(triggerId, item) {
+    if (!enabled()) return { ok: false, error: 'off' };
+    const topic = oneLine(item.topic || item.summary || `#${item.id}`, 60);
+    const view = {
+      type: 'modal',
+      callback_id: 'item_reject_modal',
+      private_metadata: JSON.stringify({ itemId: item.id }),
+      title: { type: 'plain_text', text: '拒绝这项确认' },
+      submit: { type: 'plain_text', text: '确认拒绝' },
+      close: { type: 'plain_text', text: '取消' },
+      blocks: [
+        { type: 'section', text: { type: 'mrkdwn', text: `*#${item.id}｜${safeText(topic)}*` } },
+        {
+          type: 'input',
+          block_id: 'reason_block',
+          optional: true,
+          label: { type: 'plain_text', text: '拒绝原因（可选，将记录在 thread 里）' },
+          element: {
+            type: 'plain_text_input',
+            action_id: 'reason_input',
+            multiline: true,
+            placeholder: { type: 'plain_text', text: '留空直接拒绝；填写原因便于后续回溯' },
+          },
+        },
+      ],
+    };
+    try {
+      const res = await botApi('views.open', { trigger_id: triggerId, view });
+      return res.ok ? { ok: true } : { ok: false, error: res.error || 'VIEWS_OPEN_FAILED' };
+    } catch {
+      return { ok: false, error: 'VIEWS_OPEN_FAILED' };
+    }
+  }
+
+  // 补充说明 / 前置条件 / 修改方案的弹窗：
+  // - awaiting_approval：默认仅让 Siri 按意见改方案或先做准备（不越权放行），也可选「附条件批准放行」；
+  // - awaiting_owner：填写前置准备结果或具体指令后交给 Siri 执行。
+  async function openReviseModal(triggerId, item) {
+    if (!enabled()) return { ok: false, error: 'off' };
+    const topic = oneLine(item.topic || item.summary || `#${item.id}`, 60);
+    const isApproval = item.status === 'awaiting_approval';
+    const blocks = [
+      { type: 'section', text: { type: 'mrkdwn', text: `*#${item.id}｜${safeText(topic)}*` } },
+      {
+        type: 'input',
+        block_id: 'note_block',
+        label: { type: 'plain_text', text: isApproval ? '补充条件 / 修改意见' : `补充说明（前置准备或交给 ${oneLine(assistantName, 20)} 的指示）` },
+        element: {
+          type: 'plain_text_input',
+          action_id: 'note_input',
+          multiline: true,
+          placeholder: { type: 'plain_text', text: isApproval ? '例如：先等我开好白名单再通知，或第 2 点改为…' : '例如：我已经把配置配好了，按这个口径去回复对方' },
+        },
+      },
+    ];
+    if (isApproval) {
+      const optRevise = { text: { type: 'plain_text', text: '先按意见改方案 / 做准备（暂不放行）' }, value: 'revise' };
+      const optApprove = { text: { type: 'plain_text', text: '附此条件直接批准放行' }, value: 'approve' };
+      blocks.push({
+        type: 'input',
+        block_id: 'mode_block',
+        label: { type: 'plain_text', text: '下一步' },
+        element: {
+          type: 'radio_buttons',
+          action_id: 'mode_input',
+          initial_option: optRevise,
+          options: [optRevise, optApprove],
+        },
+      });
+    }
+    const view = {
+      type: 'modal',
+      callback_id: 'item_revise_modal',
+      private_metadata: JSON.stringify({ itemId: item.id }),
+      title: { type: 'plain_text', text: isApproval ? '补充或修改方案' : `补充并交给 ${oneLine(assistantName, 16)}` },
+      submit: { type: 'plain_text', text: isApproval ? '提交' : `交给 ${oneLine(assistantName, 18)}` },
+      close: { type: 'plain_text', text: '取消' },
+      blocks,
+    };
+    try {
+      const res = await botApi('views.open', { trigger_id: triggerId, view });
+      return res.ok ? { ok: true } : { ok: false, error: res.error || 'VIEWS_OPEN_FAILED' };
+    } catch {
+      return { ok: false, error: 'VIEWS_OPEN_FAILED' };
+    }
+  }
+
+  // 每日简报：主楼只发 1 行计数摘要；thread 只展开未结待办（单条摘要收紧到 70 字），已归档组只保留计数不展开。
+  // 没有未结待办时只发主楼一行，不开空 thread；什么都没有也发一句，Owner 据此知道通道和 bridge 都还活着。
+  async function postBrief(date, brief) {
+    const byStatus = (status) => brief.open.filter((item) => item.status === status);
+    const openGroups = [
+      ['等你处理', byStatus('awaiting_owner')],
+      ['等你确认', byStatus('awaiting_approval')],
+      ['正在处理', byStatus('in_progress')],
+      ['在等请求方回答', byStatus('awaiting_requester')],
+      ['还没有结局', byStatus('new')],
+    ];
+    const archivedGroups = [
+      ['助理自动办完', brief.autoDone],
+      ['已结（外面已有结果）', brief.resolved],
+      ['知会', brief.fyi],
+      ['你确认后执行的', brief.approved],
+    ];
+    const openCounts = openGroups.filter(([, items]) => items.length).map(([title, items]) => `${title} ${items.length}`);
+    const archivedCounts = archivedGroups.filter(([, items]) => items.length).map(([title, items]) => `${title} ${items.length}`);
+    if (brief.ownerReplied) archivedCounts.push(`自回私聊 ${brief.ownerReplied}`);
+    const counts = [...openCounts, ...archivedCounts];
+    if (!counts.length) return post(`📋 **每日简报 ${date}**：没有需要你看的事。`);
+
+    if (!openCounts.length) return post(`📋 **每日简报 ${date}** · ${counts.join(' · ')}`);
+
+    const headText = `📋 **每日简报 ${date}** · ${counts.join(' · ')}（明细见 thread）`;
+    const headRes = await post(headText);
+    if (!headRes.sent) return headRes;
+
+    const detailLines = [`📋 **每日简报明细 ${date}**`];
+    for (const [title, items] of openGroups) {
+      if (!items.length) continue;
+      detailLines.push('', `**${title}** ${items.length}`);
+      for (const item of items.slice(0, LIST_LIMIT)) {
+        const raw = oneLine(item.summary || item.evidence, 70);
+        const url = await link(item);
+        const topic = item.topic ? `**${safeText(oneLine(item.topic, 50))}**：` : '';
+        detailLines.push(`- #${item.id} ${topic}${raw ? safeText(raw) : '（没有摘要）'}${url ? ` [原消息](${url})` : ''}`);
+      }
+      if (items.length > LIST_LIMIT) detailLines.push(`…另有 ${items.length - LIST_LIMIT} 件`);
+    }
+    if (archivedCounts.length) detailLines.push('', `**已归档**：${archivedCounts.join(' · ')}`);
+
+    const detailText = detailLines.join('\n');
+    const detailTs = [];
+    for (const chunk of splitMarkdown(detailText)) {
+      const part = await post(chunk, { threadTs: headRes.ts });
+      if (part.sent) detailTs.push(part.ts);
+    }
+    return { ...headRes, detailTs };
+  }
+
+  // bot 私聊里交办的事，由 bot 回在那个 thread 里；可选附带原生 plan 进度块。
+  async function replyInBotDm(item, text, { blocks = null } = {}) {
+    return post(text, { threadTs: item.thread_ts, blocks });
+  }
+
+  function defaultPlanHeader(plan) {
+    const tasks = plan.tasks || [];
+    const total = tasks.length;
+    const done = tasks.filter((t) => t.status === 'complete').length;
+    const errored = tasks.filter((t) => t.status === 'error');
+    if (errored.length) return `⚠️ **步骤异常**｜${oneLine(safeText(errored[0].title), 60)}（已完成 ${done}/${total}）`;
+    if (total > 0 && done === total) return `✅ **步骤已全部完成**（${total}/${total}）`;
+    const active = tasks.filter((t) => t.status === 'in_progress');
+    if (active.length === 1) return `🔵 **处理中**｜正在执行：${oneLine(safeText(active[0].title), 60)}（${done}/${total}）`;
+    if (active.length > 1) return `🔵 **处理中**｜并行推进 ${active.length} 项（已完成 ${done}/${total}）`;
+    if (done > 0) return `🔵 **处理中**｜已完成 ${done}/${total} 步`;
+    return `🔵 **已接手，开始推进**（共 ${total} 步）`;
+  }
+
+  // 在 Bot 私聊主楼卡片（或 bot 私聊交办 thread）原地设置或清空 Slack 原生 `plan` 进度块。
+  // Bot 私聊交办 thread 下，上方自动附一行 Markdown 状态说明（传了 text 用自定义文案，未传按步骤状态自动生成）。
+  async function setItemPlan(item, planInput, { text = null } = {}) {
+    if (!enabled()) return { updated: false, reason: 'off' };
+    const store = getStore();
+    if (!store) return { updated: false, reason: 'LEDGER_UNAVAILABLE' };
+    let ch;
+    try { ch = await channel(); } catch { ch = null; }
+    if (!ch) return { updated: false, reason: 'OWNER_CHANNEL_UNAVAILABLE' };
+    const planKey = `item_plan:${item.id}`;
+    const msgKey = `item_plan_msg:${item.id}`;
+    if (planInput === null) {
+      store.setMeta(planKey, '');
+      if (item.channel === ch) {
+        const existingTs = store.getMeta(msgKey);
+        if (!existingTs) return { updated: true, cleared: true };
+        const up = await updateMessage(ch, existingTs, '⚪ **进度条已清除**');
+        if (!up.updated && !['message_not_found', 'cant_update_message'].includes(up.reason)) {
+          return { updated: false, reason: up.reason };
+        }
+        store.setMeta(msgKey, '');
+        return { updated: true, cleared: true, channel: ch, ts: existingTs };
+      }
+      const res = await refreshHead(item);
+      return { ...res, cleared: true };
+    }
+    const built = buildPlanBlock(planInput);
+    if (built.error) return { updated: false, reason: built.error, detail: built.detail };
+    const cleanText = typeof text === 'string' && text.trim() ? text.trim() : null;
+    const scanText = cleanText ? `${cleanText}\n${built.textForSecretScan}` : built.textForSecretScan;
+    const rule = findSecret(scanText);
+    if (rule) return { updated: false, reason: 'SECRET_PATTERN', rule };
+    store.setMeta(planKey, JSON.stringify(planInput));
+    if (item.channel === ch) {
+      const headerText = cleanText || defaultPlanHeader(planInput);
+      const dmBlocks = [{ type: 'markdown', text: fitMarkdown(headerText) }, built.block];
+      const existingTs = store.getMeta(msgKey);
+      if (existingTs) {
+        const up = await updateMessage(ch, existingTs, headerText, { blocks: dmBlocks });
+        if (up.updated) return { updated: true, channel: ch, ts: existingTs };
+        if (!['message_not_found', 'cant_update_message'].includes(up.reason)) {
+          return { updated: false, reason: up.reason };
+        }
+      }
+      const sent = await post(headerText, { threadTs: item.thread_ts, itemId: item.id, kind: 'plan', blocks: dmBlocks });
+      if (!sent.sent) return { updated: false, reason: sent.reason };
+      store.setMeta(msgKey, sent.ts);
+      return { updated: true, channel: sent.channel, ts: sent.ts };
+    }
+    const refreshed = await refreshHead(item);
+    if (refreshed.updated) return { updated: true, channel: ch, ts: store.noticeThread(item.id)?.thread_ts || null };
+    return refreshed;
+  }
+
+  // Owner 交办的一句（bot 私聊里说的、频道里 @Siri 或 @自己）已经交给助理：由 bot 在那条消息上加 :eyes:，让 Owner 知道收到了。
+  // 已经有了算成功；bot 不在那个会话里时返回 Slack 的错误（not_in_channel、channel_not_found），由调用方跳过。
+  async function acknowledge(item) {
+    if (!enabled()) return { added: false, reason: 'off' };
+    try {
+      const res = await botApi('reactions.add', { channel: item.channel, timestamp: item.message_ts, name: 'eyes' });
+      if (res.ok || res.error === 'already_reacted') return { added: true };
+      return { added: false, reason: res.error || 'SLACK_REACTION_FAILED' };
+    } catch {
+      return { added: false, reason: 'SLACK_REACTION_FAILED' };
+    }
+  }
+
+  // 事情结掉或叫停：去掉助理加过的 :eyes:（账本的 eyes_by）。谁加的谁去掉：bot 加的用 bot 的身份，user 是以 Owner 的账号加的。
+  // Owner 自己加的没有记录，不碰。已经没有了算去掉。返回 removed；reason 为 not_needed（助理没加过）或去不掉的原因。
+  async function removeEyes(item) {
+    if (!item.eyes_by) return { removed: false, reason: 'not_needed' };
+    const token = item.eyes_by === 'bot' ? botToken : userToken;
+    if (!token) return { removed: false, reason: item.eyes_by === 'bot' ? 'BOT_UNAVAILABLE' : 'USER_TOKEN_MISSING' };
+    let res;
+    try {
+      res = await api(token, 'reactions.remove', { channel: item.channel, timestamp: item.message_ts, name: 'eyes' });
+    } catch {
+      return { removed: false, reason: 'SLACK_REACTION_FAILED' };
+    }
+    if (!res.ok && res.error !== 'no_reaction') return { removed: false, reason: res.error || 'SLACK_REACTION_FAILED' };
+    try { getStore()?.setEyes(item.id, null); } catch {}
+    return { removed: true };
+  }
+
+  // 别人私聊 bot 时回的一句：这是 Owner 的个人助理，要用请找 Owner。只发到对方和 bot 的那个私聊。
+  async function declineOther(otherChannel) {
+    if (!enabled()) return { sent: false, reason: 'off' };
+    try {
+      const res = await botApi('chat.postMessage', {
+        channel: otherChannel,
+        text: `Hi, this is ${ownerName}'s personal agent, and only ${ownerName} can use it. If you'd like to use it, please contact <@${ownerId}>.`,
+      });
+      return res.ok ? { sent: true, ts: res.ts } : { sent: false, reason: res.error || 'SLACK_POST_FAILED' };
+    } catch {
+      return { sent: false, reason: 'SLACK_POST_FAILED' };
+    }
+  }
+
+  // 别人 @Siri 时，由 bot 在那条消息上加 :x:：Siri 只为 Owner 服务，不接。bot 不在那个会话里时返回 Slack 的错误，由调用方跳过。
+  async function markDeclined(otherChannel, ts) {
+    if (!enabled()) return { added: false, reason: 'off' };
+    try {
+      const res = await botApi('reactions.add', { channel: otherChannel, timestamp: ts, name: 'x' });
+      if (res.ok || res.error === 'already_reacted') return { added: true };
+      return { added: false, reason: res.error || 'SLACK_REACTION_FAILED' };
+    } catch {
+      return { added: false, reason: 'SLACK_REACTION_FAILED' };
+    }
+  }
+
+  // 不挂在事项上的一条（例行任务的知会、规则改动、等批准的申请）。
+  // detail 给了时：text 作为极简主楼发出去，detail 拆段发进该消息的 thread（避免长篇报告刷屏）。
+  async function tell(text, { threadTs = null, blocks = null, detail = null } = {}) {
+    if (detail && findSecret(detail)) return { sent: false, reason: 'SECRET_PATTERN' };
+    const headRes = await post(text, { threadTs, blocks });
+    if (!headRes.sent || !detail) return headRes;
+    const detailTs = [];
+    for (const chunk of splitMarkdown(detail)) {
+      const part = await post(chunk, { threadTs: headRes.ts });
+      if (!part.sent) return { ...headRes, detailTs, detailError: part.reason };
+      detailTs.push(part.ts);
+    }
+    return { ...headRes, detailTs };
+  }
+
+  return {
+    enabled, channel, notifyItem, refreshHead, syncSession, postThreadNote, openRejectModal, openReviseModal, updateMessage,
+    privateText, privateHeadText, postPrivateHead, sendPrivately, postBrief, replyInBotDm, setItemPlan, acknowledge, removeEyes, declineOther, markDeclined,
+    tell, alert: (text) => post(`⚠️ **故障**｜${text}`),
+  };
+}

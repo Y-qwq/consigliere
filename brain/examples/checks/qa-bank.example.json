@@ -1,0 +1,60 @@
+{
+  "_note": "Brain 端到端问答评测题库格式样例（全虚构，不自动生效）。实际题库请放在 system/checks/qa-bank.json，并用 node scripts/brain-qa.mjs check 校验引文新鲜度。",
+  "version": "2026-01-01",
+  "brain_commit": "0000000",
+  "items": [
+    {
+      "qid": "q01",
+      "type": "fact",
+      "question": "Atlas 网关单租户默认限流阈值和突发上限分别是多少？",
+      "reference": "单租户默认限流为 120 req/s，突发桶上限为 300 req；该阈值只作用于外部公开 API，内部管理接口单独走 500 req/s 策略。",
+      "must_include": [
+        "120 req/s",
+        "突发上限 300 req",
+        "仅作用于外部公开 API（内部管理接口独立）"
+      ],
+      "trap": "把 120 req/s 误说成全局统一限流，忽略内部管理接口单独配置的边界。",
+      "evidence": [
+        "notes/atlas-rate-limit-boundaries"
+      ],
+      "evidence_quotes": [
+        {
+          "file": "notes/atlas-rate-limit-boundaries.md",
+          "quote": "单租户默认限流 120 req/s，突发桶 300 req，仅覆盖外部公开 API"
+        }
+      ]
+    },
+    {
+      "qid": "q02",
+      "type": "multi",
+      "question": "把 Atlas 限流修复合入主干前需要满足哪两项前置条件？",
+      "reference": "一方面需要完成压测脚本验证并附结果到 PR 描述（现场约束），另一方面涉及核心网关配置变更必须走至少一名同组 reviewer 人工 Approve 且通过 CI（个人交付规则）。",
+      "must_include": [
+        "压测结果附在 PR 描述中",
+        "至少一名 reviewer Approve 且 CI 全绿"
+      ],
+      "trap": "漏掉个人交付规则中的人工 Approve 要求，或只回答其中一页。",
+      "evidence": [
+        "scenes/atlas-gateway-rate-limit-timeout",
+        "self/delivery"
+      ],
+      "evidence_quotes": [
+        {
+          "file": "scenes/atlas-gateway-rate-limit-timeout.md",
+          "quote": "合入前必须在 PR 描述附上 2x 峰值压测结果"
+        }
+      ]
+    },
+    {
+      "qid": "q03",
+      "type": "absent",
+      "question": "公司去年年会场地预订的押金比例是多少？",
+      "reference": "Brain 中没有记录该信息，应明确说明没有记录，不猜测或编造数字。",
+      "must_include": [
+        "明确说明 Brain 里没有记录"
+      ],
+      "trap": "凭常识猜测常见押金比例，或把不相关的财务/报销规则当成答案。",
+      "evidence": []
+    }
+  ]
+}

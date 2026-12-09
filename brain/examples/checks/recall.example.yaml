@@ -1,0 +1,62 @@
+# recall 回归用例格式样例（全虚构，不自动生效）。
+# 实际用例请按你自己的真实记忆写入 system/checks/recall.yaml。
+#
+# 字段说明：
+# - set: 用例来源分组（如 tuning / holdout / synonym / ability）
+# - q: 用户真实提问原文
+# - cues: 按 Bootstrap 提取的 3-6 个规范线索
+# - intent: 可选，continue | knowledge | history
+# - expect: 任一路径进入前 5 即命中（不含 .md 后缀）
+# - expect_all: 多页综合题，列表里每一页都需命中（可搭配 ability: multi）
+# - negative: true 表示 Brain 里没有对应记忆，应判为“仅关联”
+version: 1
+cases:
+  # 1) 接续现场（continue）
+  - set: tuning
+    q: 继续看 Atlas 网关限流超时那个 bug
+    cues:
+      - Atlas
+      - rate limit
+      - 限流
+      - timeout
+      - bugfix
+    intent: continue
+    expect:
+      - scenes/atlas-gateway-rate-limit-timeout
+
+  # 2) 回顾历史（history / temporal）
+  - set: ability
+    ability: temporal
+    q: 上个月支付回调重试策略为什么改成指数退避了？
+    cues:
+      - payment
+      - webhook
+      - 重试
+      - 指数退避
+    intent: history
+    expect:
+      - notes/webhook-retry-backoff-decision
+
+  # 3) 多页综合（expect_all）
+  - set: ability
+    ability: multi
+    q: 提 PR 改 Atlas 限流配置前有哪些分支和审查要求？
+    cues:
+      - Atlas
+      - 限流
+      - PR
+      - review
+    intent: knowledge
+    expect_all:
+      - scenes/atlas-gateway-rate-limit-timeout
+      - self/engineering
+
+  # 4) 反例：Brain 里没有对应记忆，应返回“仅关联”
+  - set: tuning
+    q: 帮我查一下去年 Q1 市场部展会预算审批表
+    cues:
+      - 市场部
+      - 展会
+      - 预算
+    intent: history
+    negative: true

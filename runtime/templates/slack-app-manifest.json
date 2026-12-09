@@ -1,0 +1,85 @@
+{
+  "display_information": {
+    "name": "{{OWNER}}'s {{ASSISTANT}}",
+    "description": "Personal AI consigliere for {{OWNER}}",
+    "background_color": "#2D3748"
+  },
+  "features": {
+    "app_home": {
+      "home_tab_enabled": false,
+      "messages_tab_enabled": true,
+      "messages_tab_read_only_enabled": false
+    },
+    "bot_user": {
+      "display_name": "{{OWNER}}'s {{ASSISTANT}}",
+      "always_online": true
+    },
+    "agent_view": {
+      "agent_description": "{{OWNER}}'s personal assistant. Handles and tracks Slack messages that need {{OWNER}}. Only {{OWNER}} can use it — please @{{OWNER}} directly.",
+      "suggested_prompts": [
+        {
+          "title": "今日进展",
+          "message": "汇总今天的事：办完了哪些、还在办的卡在哪、哪些在等我处理（每件一句话说清要我做什么）。"
+        },
+        {
+          "title": "本周进展",
+          "message": "汇总本周的事：办完了哪些、还没结的有哪些，按项目分组，等我处理的放最前面。"
+        }
+      ]
+    }
+  },
+  "oauth_config": {
+    "scopes": {
+      "user": [
+        "channels:history",
+        "channels:read",
+        "groups:history",
+        "groups:read",
+        "im:history",
+        "im:read",
+        "mpim:history",
+        "mpim:read",
+        "users:read",
+        "chat:write",
+        "reactions:read",
+        "reactions:write",
+        "files:write"
+      ],
+      "bot": [
+        "channels:read",
+        "groups:read",
+        "im:history",
+        "im:read",
+        "im:write",
+        "mpim:read",
+        "chat:write",
+        "chat:write.public",
+        "reactions:write",
+        "files:write",
+        "assistant:write"
+      ]
+    },
+    "pkce_enabled": false
+  },
+  "settings": {
+    "event_subscriptions": {
+      "user_events": [
+        "message.channels",
+        "message.groups",
+        "message.im",
+        "message.mpim",
+        "reaction_added"
+      ],
+      "bot_events": [
+        "message.im"
+      ]
+    },
+    "interactivity": {
+      "is_enabled": true
+    },
+    "org_deploy_enabled": false,
+    "socket_mode_enabled": true,
+    "token_rotation_enabled": false,
+    "app_level_token_rotation_enabled": false
+  }
+}

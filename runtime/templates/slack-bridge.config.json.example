@@ -1,0 +1,70 @@
+{
+  "owner": {
+    "name": "REPLACE_WITH_OWNER_NAME",
+    "userId": "U00000000000",
+    "selfDmChannel": "D00000000000",
+    "assistant": {
+      "name": "REPLACE_WITH_ASSISTANT_NAME",
+      "botUserId": "U00000000001"
+    },
+    "ignoreMentions": [],
+    "unsignedDmChannels": []
+  },
+  "pausedChannels": [],
+  "ledger": {
+    "entries": [
+      "mention",
+      "eyes",
+      "self"
+    ],
+    "batchMinutes": 15,
+    "rewakeMinutes": 30,
+    "remindAfterMinutes": 240,
+    "briefAt": "09:00",
+    "ownerChannel": "slack_bot",
+    "channelIdentity": "bot",
+    "agentSessions": false,
+    "ownerOnlyChannels": [],
+    "mentionGroups": [],
+    "trustedBots": [],
+    "autoResolve": [],
+    "workHours": {
+      "start": "09:00",
+      "end": "19:45",
+      "timezone": "Asia/Singapore"
+    }
+  },
+  "multica": {
+    "cli": "/path/to/multica",
+    "profile": "REPLACE_WITH_MULTICA_PROFILE",
+    "workspaceId": "00000000-0000-0000-0000-000000000000",
+    "agentId": "00000000-0000-0000-0000-000000000000",
+    "agentName": "Assistant"
+  },
+  "routines": [
+    {
+      "name": "Example Multica Routine",
+      "autopilotId": "00000000-0000-0000-0000-000000000000",
+      "days": [1, 2, 3, 4, 5],
+      "dueBy": "11:00"
+    },
+    {
+      "name": "Example Local Daily",
+      "statusFile": "/path/to/.brain/daily/last-run.json",
+      "days": [1, 2, 3, 4, 5],
+      "dueBy": "14:30"
+    }
+  ],
+  "guard": {
+    "repo": "REPLACE_WITH_GITHUB_OWNER/REPLACE_WITH_REPO",
+    "notifyUnprotected": false,
+    "targets": [
+      {
+        "name": "assistant",
+        "kind": "skill",
+        "id": "00000000-0000-0000-0000-000000000000",
+        "path": "multica/skills/assistant/SKILL.md"
+      }
+    ]
+  }
+}

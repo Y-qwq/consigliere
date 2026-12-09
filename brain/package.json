@@ -1,0 +1,15 @@
+{
+  "name": "brain",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "recall": "node scripts/brain-recall.mjs",
+    "views": "node scripts/brain-views.mjs",
+    "health": "node scripts/brain-health.mjs",
+    "lint": "node scripts/brain-lint.mjs",
+    "test": "node --test scripts/brain.test.mjs"
+  },
+  "dependencies": {
+    "yaml": "2.9.0"
+  }
+}

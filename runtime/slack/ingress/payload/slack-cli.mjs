@@ -1,0 +1,812 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { openItems, readLedgerConfig, readOwnerConfig, addWorkMinutes } from './items.mjs';
+import { createOwnerChannel, findSecret, buildPlanBlock, OWNER_CHANNEL, MARKDOWN_LIMIT, TOP_LEVEL_INLINE_LIMIT, TOP_LEVEL_INLINE_MAX_LINES, isLongForTopLevel } from './owner-channel.mjs';
+
+const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+const USAGE = `Usage: node slack-cli.mjs <command>
+  reply-item <item-id> <text...> [--image <path>]... [--plan-file <json>] [--as-owner | --to-owner [--summary <short summary>]]
+                                     reply in the thread of a ledger item; images go in the same message; --plan-file embeds a native Slack plan block (bot replies only).
+                                     channels: by the bot when ledger.channelIdentity is "bot"; DMs: as the owner, signed.
+                                     --as-owner: as the owner this once, only when the owner said so
+                                     --to-owner: not in the thread; the bot sends it to the owner in the bot's DM, when the owner asked for it privately;
+                                                 bodies over 300 chars or 5 lines require --summary (posts summary at top level and full content in thread)
+  plan-item <item-id> (--plan-file <json> [--text <summary>] | --clear)
+                                     set or clear a live native Slack plan progress block on the item's Bot DM head card (or Bot DM thread with an optional Markdown summary line) in place
+  thread-item <item-id>              read the conversation a ledger item belongs to
+  eyes-item <item-id>                add :eyes: to the message of a ledger item
+  uneyes-item <item-id>              remove the :eyes: the assistant added to that message
+  notify-item <item-id> <text...>    tell the owner about a ledger item in the assistant bot's DM
+  mark-item <item-id> [--skip-ts <ts>]
+                                     rewrite the item's first notice to its current state (used by item-cli)
+  reply|send <channel> <thread_ts|-> <text...> [--as-owner]
+                                     post without a ledger item (routine reports); same identity rule as reply-item; splits overlong bodies into the same message's thread
+  update <channel> <ts> [text...] [--plan-file <json>]
+                                     edit a bot-authored message in place; supports embedding/refreshing a native Slack plan block
+  tell-owner --topic <topic> [--summary <short summary>] <text...>
+                                     tell the owner something not tied to an item, in the bot's DM (routine reports, rule changes).
+                                     bodies over 300 chars or 5 lines require --summary (posts summary at top level and full text in thread)
+  react|unreact <channel> <timestamp> <name>`;
+
+function readPlanFile(filePath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return { error: 'PLAN_NOT_FOUND', path: filePath };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { error: 'INVALID_PLAN', detail: 'plan file is not valid JSON', path: filePath };
+  }
+  const built = buildPlanBlock(parsed);
+  if (built.error) return { ...built, path: filePath };
+  return { plan: parsed, block: built.block, textForSecretScan: built.textForSecretScan };
+}
+
+// 发出前检查的密钥与凭据格式在 owner-channel.mjs 里，bot 私聊的通知也用同一套。
+export { findSecret };
+
+// 助理标识来自 config.json 的 owner 段：✦ <主人>'s <助理> · AI Autopilot / Triggered by <主人>。
+function signaturesFor(owner) {
+  return { autopilot: `${owner.signature} · AI Autopilot`, triggered: `${owner.signature} · Triggered by ${owner.name}` };
+}
+
+// 调用方自己带上的助理标识（含旧的"发送工具"写法）在发出前去掉，由程序统一加。
+function stripSignature(rawText, owner) {
+  const who = owner.signaturePattern.source;
+  return rawText
+    .replace(new RegExp(`\\n?_发送工具\\s+${who}_\\s*$`, 'i'), '')
+    .replace(new RegExp(`\\n?\\*发送工具\\*\\s+${who}\\s*$`, 'i'), '')
+    .replace(new RegExp(`\\n?✦\\s*${who}(?:\\s*·\\s*(?:AI Autopilot|(?:Triggered|Confirmed) by .+?))?\\s*$`, 'i'), '')
+    .trim();
+}
+
+// 个人身份发出时的 context 签名：触发来自 Owner（self / eyes）、经 Owner 确认放行（approved_at）或显式 --as-owner 标 Triggered by Owner；
+// 其余（同事触发自动档、例行任务等）标 AI Autopilot。
+function signatureFor(signatures, item, { asOwner = false } = {}) {
+  if (asOwner) return signatures.triggered;
+  if (item && (item.approved_at != null || item.entry === 'self' || item.entry === 'eyes')) return signatures.triggered;
+  return signatures.autopilot;
+}
+
+// 正文是标准 Markdown，放进 markdown block 由 Slack 解析；助理标识放在下面的小字里。
+// 顶层 text 是通知和无障碍用的纯文本。
+function signedPayload(channel, body, signature) {
+  return {
+    channel,
+    text: `${body}\n${signature}`,
+    blocks: [
+      { type: 'markdown', text: body },
+      { type: 'context', elements: [{ type: 'mrkdwn', text: signature }] },
+    ],
+  };
+}
+
+// Slack chat.update 对顶层通知兜底字段 text 有约 4,000 字节上限，超过会报 msg_too_long；
+// 完整 Markdown 留在 blocks 里（上限 12,000 字符），这里只在超长时把 text 截成简短预览。
+function previewText(body) {
+  if (Buffer.byteLength(body, 'utf8') <= 1000) return body;
+  return `${body.slice(0, 200).trimEnd()}…`;
+}
+
+// 超出单条消息上限时按段落、换行、空格优先切分，只在单个连续片段超限时硬切。
+function splitBody(text, limit) {
+  if (text.length <= limit) return [text];
+  const chunks = [];
+  let rest = text;
+  while (rest.length > limit) {
+    const slice = rest.slice(0, limit);
+    let cut = slice.lastIndexOf('\n\n');
+    if (cut < limit * 0.3) cut = slice.lastIndexOf('\n');
+    if (cut < limit * 0.3) cut = slice.lastIndexOf(' ');
+    if (cut <= 0) cut = limit;
+    const head = rest.slice(0, cut).trimEnd();
+    if (head) chunks.push(head);
+    rest = rest.slice(cut).trimStart();
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+// 回复可以附图片（截图）。只收 PNG、JPEG、GIF、WebP，按文件头判断、不看扩展名：附件不能用来把任意本地文件发出去。
+const IMAGE_LIMIT = 10;
+const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+
+function isImage(data) {
+  const ascii = (from, to) => data.subarray(from, to).toString('latin1');
+  return (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+    || (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff)
+    || (data.length >= 6 && ['GIF87a', 'GIF89a'].includes(ascii(0, 6)))
+    || (data.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP');
+}
+
+// 读出要附的图片；有一张不合格，整条回复都不发。
+function readImages(paths) {
+  if (paths.length > IMAGE_LIMIT) return { error: 'TOO_MANY_IMAGES', limit: IMAGE_LIMIT };
+  const images = [];
+  for (const file of paths) {
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      return { error: 'IMAGE_NOT_FOUND', path: file };
+    }
+    if (!stat.isFile()) return { error: 'IMAGE_NOT_FOUND', path: file };
+    if (stat.size > IMAGE_MAX_BYTES) return { error: 'IMAGE_TOO_LARGE', path: file, limit: IMAGE_MAX_BYTES };
+    const data = fs.readFileSync(file);
+    if (!isImage(data)) return { error: 'NOT_AN_IMAGE', path: file };
+    images.push({ name: path.basename(file), data });
+  }
+  return { images };
+}
+
+// 返回 { code, output }：output 打印成一行 JSON，code 是退出码。
+// 按事项的命令：0 成功，1 失败，2 因命中密钥格式没有发出。
+// 原有的 reply、send、react、unreact 沿用旧约定：Slack 拒绝时退出码仍是 0，结果看输出里的 ok；只有命中密钥格式时为 2。
+export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetch: fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
+  const SECRETS_FILE = path.join(baseDir, 'secrets.json');
+  const CONFIG_FILE = path.join(baseDir, 'config.json');
+  const OWNER = readOwnerConfig(CONFIG_FILE);
+  const OWNER_USER_ID = OWNER.userId;
+  const SIGNATURES = signaturesFor(OWNER);
+  const SENT_TS_FILE = path.join(baseDir, 'sent-ts.json');
+
+  let secrets = {};
+  try {
+    secrets = JSON.parse(fs.readFileSync(SECRETS_FILE, 'utf8'));
+  } catch {}
+  const TOKEN = env.SLACK_USER_TOKEN || secrets.SLACK_USER_TOKEN;
+  const BOT_TOKEN = env.SLACK_BOT_TOKEN || secrets.SLACK_BOT_TOKEN;
+  const ownerFor = (store) => createOwnerChannel({
+    fetch: fetchImpl, botToken: BOT_TOKEN, userToken: TOKEN, ownerId: OWNER_USER_ID, ownerName: OWNER.name, assistantName: OWNER.assistantName,
+    getStore: () => store, isEnabled: () => readLedgerConfig(CONFIG_FILE).ownerChannel === OWNER_CHANNEL,
+    isSessionsEnabled: () => readLedgerConfig(CONFIG_FILE).agentSessions,
+  });
+  // 这件事是不是在 bot 私聊里交办的。
+  const inBotDm = (owner, store, item) => owner.enabled() && item.channel === store.getMeta('owner_bot_channel');
+  const ledgerConfig = readLedgerConfig(CONFIG_FILE);
+  const noticeOf = (result) => (result.sent ? 'sent' : ['off', 'not_needed'].includes(result.reason) ? result.reason : 'failed');
+
+  function recordSentTs(ts) {
+    if (!ts) return;
+    let list = [];
+    try {
+      list = JSON.parse(fs.readFileSync(SENT_TS_FILE, 'utf8'));
+    } catch {}
+    list.push(ts);
+    if (list.length > 500) list = list.slice(-500);
+    fs.writeFileSync(SENT_TS_FILE, JSON.stringify(list));
+  }
+
+  async function slackApi(method, body) {
+    const res = await fetchImpl(`https://slack.com/api/${method}`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${TOKEN}`,
+        'Content-Type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify(body),
+    });
+    return await res.json();
+  }
+
+  // 只读接口和上传文件的接口用表单方式调用。
+  async function slackRead(method, params, token = TOKEN) {
+    const res = await fetchImpl(`https://slack.com/api/${method}`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' },
+      body: new URLSearchParams(params).toString(),
+    });
+    return await res.json();
+  }
+
+  // 以 bot 的身份写：频道里的回复和 :eyes:，以及 bot 私聊里 bot 加的 :eyes:。
+  async function botApi(method, body) {
+    const res = await fetchImpl(`https://slack.com/api/${method}`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${BOT_TOKEN}`, 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(body),
+    });
+    return await res.json();
+  }
+
+  // 对话是私聊（1 对 1 或多人私聊）还是频道，问 Slack 一次后记在账本里。
+  // 私有频道和多人私聊的 ID 前缀分不开：bot 看得见公开频道和它加入的对话；看不见的用 Owner 的身份再问，
+  // Owner 的 token 能读多人私聊，读频道会报 missing_scope（没有 channels:read、groups:read），据此认成频道。
+  // 两边都问不出来时返回 null，调用方不猜，什么都不发。
+  async function conversationKind(store, channel) {
+    if (channel.startsWith('D')) return 'dm';
+    const key = `conversation_kind:${channel}`;
+    const saved = store.getMeta(key);
+    if (saved === 'dm' || saved === 'channel') return saved;
+    const kindOf = (c) => (c.is_im || c.is_mpim ? 'dm' : 'channel');
+    let kind = null;
+    const byBot = BOT_TOKEN ? await slackRead('conversations.info', { channel }, BOT_TOKEN) : {};
+    if (byBot.ok && byBot.channel) kind = kindOf(byBot.channel);
+    else {
+      const byOwner = await slackRead('conversations.info', { channel });
+      if (byOwner.ok && byOwner.channel) kind = kindOf(byOwner.channel);
+      else if (byOwner.error === 'missing_scope') kind = 'channel';
+    }
+    if (kind) store.setMeta(key, kind);
+    return kind;
+  }
+
+  // 这件事的回复和 :eyes: 由谁发：bot 私聊里交办的由 bot；ledger.channelIdentity 为 "bot" 时频道里由 bot（Owner 2026-11-17，一次性切换）；
+  // 1 对 1 和多人私聊 bot 不在里面，照旧以 Owner 的账号发并带助理标识。asOwner 是 Owner 明确说"这次用我的身份"时的一次性例外。
+  async function speakerFor(owner, store, item, asOwner = false) {
+    if (inBotDm(owner, store, item)) return { speaker: 'bot_dm' };
+    if (asOwner || ledgerConfig.channelIdentity !== 'bot') return { speaker: 'owner' };
+    const kind = await conversationKind(store, item.channel);
+    if (!kind) return { error: 'CONVERSATION_KIND_UNKNOWN' };
+    if (kind === 'dm') return { speaker: 'owner' };
+    if (!BOT_TOKEN) return { error: 'BOT_UNAVAILABLE' };
+    return { speaker: 'bot' };
+  }
+  // bot 进不去的私有频道：不偷偷换回 Owner 的身份，报给助理去问 Owner。
+  const botRefused = (error) => (['not_in_channel', 'channel_not_found'].includes(error) ? 'BOT_NOT_IN_CHANNEL' : error);
+
+  // 先把图片传到 Slack，此时还不出现在任何对话里；文件名经过密钥检查，失败就什么都不发。
+  async function stageImages(images, token) {
+    const staged = [];
+    for (const image of images) {
+      if (findSecret(image.name)) return { error: 'SECRET_PATTERN' };
+      const target = await slackRead('files.getUploadURLExternal', { filename: image.name, length: String(image.data.length) }, token);
+      if (!target.ok || !target.upload_url || !target.file_id) return { error: target.error || 'IMAGE_UPLOAD_FAILED' };
+      const sent = await fetchImpl(target.upload_url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: image.data });
+      if (!sent.ok) return { error: 'IMAGE_UPLOAD_FAILED' };
+      staged.push({ id: target.file_id, title: image.name });
+    }
+    return { staged };
+  }
+
+  // 图文一起发出时 Slack 不直接返回消息的 ts；Owner 账号的 token 没有 files:read，就从 thread 最近的消息里找带这张图的那一条。
+  // 读都用 Owner 的身份：bot 不加入频道也能发，但读不到它没加入的频道。
+  // 找不到不影响识别：以 Owner 的账号发的那一条带助理标识，bot 发的 bridge 按发送者认出。
+  async function findShareTs(channel, threadTs, fileId) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise((resolve) => setTimeout(resolve, 800));
+      try {
+        const res = await slackRead('conversations.replies', { channel, ts: threadTs, oldest: String(Math.floor(now() / 1000) - 300), limit: '50' });
+        const hit = (res.messages || []).find((m) => (m.files || []).some((file) => file.id === fileId));
+        if (hit) return hit.ts;
+      } catch {}
+    }
+    return null;
+  }
+
+  // Owner 要求私发给他：不回原 thread，由 bot 发到 bot 私聊，作为新的一条（Owner 2026-11-17：在频道里说"查一下并私发给我"）。
+  // 正文偏长（>300 字或 >5 行）时必须传 --summary，主楼只发摘要，完整正文（及图片）发进该主楼的 thread，避免私聊刷屏。
+  // 结掉时不再另外告诉 Owner：结果已经在他私聊里了。
+  async function replyToOwner(store, owner, item, body, images, { summary = null } = {}) {
+    if (!owner.enabled()) return { code: 1, output: { ok: false, error: 'OWNER_CHANNEL_OFF', item_id: item.id } };
+    const cleanSummary = summary ? summary.trim() : null;
+    if (cleanSummary && cleanSummary.length > 1000) return { code: 1, output: { ok: false, error: 'SUMMARY_TOO_LONG', limit: 1000, item_id: item.id } };
+    if (!cleanSummary && isLongForTopLevel(body)) {
+      return { code: 1, output: { ok: false, error: 'SUMMARY_REQUIRED', limit: TOP_LEVEL_INLINE_LIMIT, max_lines: TOP_LEVEL_INLINE_MAX_LINES, item_id: item.id } };
+    }
+    const splitToThread = Boolean(cleanSummary);
+    let channel = null, ts = null, shared = null, detailTs = null;
+
+    if (images.length) {
+      const upload = await stageImages(images, BOT_TOKEN);
+      if (upload.error) return { code: 1, output: { ok: false, error: upload.error, item_id: item.id } };
+      const ch = await owner.channel();
+      if (!ch) return { code: 1, output: { ok: false, error: 'OWNER_CHANNEL_UNAVAILABLE', item_id: item.id } };
+
+      if (splitToThread) {
+        const headRes = await owner.postPrivateHead(item, cleanSummary);
+        if (!headRes.sent) return { code: 1, output: { ok: false, error: headRes.reason, item_id: item.id } };
+        ({ channel, ts } = headRes);
+        const bodyChunks = splitBody(body, MARKDOWN_LIMIT - 200);
+        try {
+          shared = await slackRead('files.completeUploadExternal', {
+            files: JSON.stringify(upload.staged), channel_id: ch, thread_ts: ts, blocks: JSON.stringify([{ type: 'markdown', text: bodyChunks[0] }]),
+          }, BOT_TOKEN);
+        } catch {
+          shared = { ok: false, error: 'IMAGE_SHARE_FAILED' };
+        }
+        if (shared.ok) {
+          const shareTs = await findShareTs(ch, ts, upload.staged[0].id);
+          detailTs = shareTs ? [shareTs] : [];
+          for (const extra of bodyChunks.slice(1)) {
+            const part = await owner.tell(extra, { threadTs: ts });
+            if (part.sent && part.ts) detailTs.push(part.ts);
+          }
+        } else {
+          // 图文合并发进 thread 失败时，降级发纯文本进同一 thread，不丢正文。
+          detailTs = [];
+          for (const chunk of bodyChunks) {
+            const part = await owner.tell(chunk, { threadTs: ts });
+            if (part.sent && part.ts) detailTs.push(part.ts);
+          }
+        }
+      } else {
+        try {
+          shared = await slackRead('files.completeUploadExternal', {
+            files: JSON.stringify(upload.staged), channel_id: ch, blocks: JSON.stringify([{ type: 'markdown', text: await owner.privateText(item, body) }]),
+          }, BOT_TOKEN);
+        } catch {
+          shared = { ok: false, error: 'IMAGE_SHARE_FAILED' };
+        }
+        if (shared.ok) {
+          channel = ch;
+          for (let attempt = 0; attempt < 3 && !ts; attempt++) {
+            if (attempt) await new Promise((resolve) => setTimeout(resolve, 800));
+            const res = await slackRead('conversations.history', { channel: ch, oldest: String(Math.floor(now() / 1000) - 300), limit: '20' });
+            ts = (res.messages || []).find((m) => (m.files || []).some((file) => file.id === upload.staged[0].id))?.ts ?? null;
+          }
+          if (ts) store.recordNotice(ch, ts, ts, item.id, 'private');
+        }
+      }
+    }
+
+    const imageResult = shared ? (shared.ok ? { ok: true, count: images.length } : { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' }) : undefined;
+    if (!channel) {
+      const res = await owner.sendPrivately(item, body, { summary: cleanSummary });
+      if (!res.sent) return { code: 1, output: { ok: false, error: res.reason, item_id: item.id, ...(imageResult ? { images: imageResult } : {}) } };
+      ({ channel, ts } = res);
+      if (res.detailTs?.length) detailTs = res.detailTs;
+      if (res.detailError) {
+        store.recordReply(item.id, channel, ts, 'bot');
+        return { code: 1, output: { ok: false, error: res.detailError, ts, channel, item_id: item.id, as: 'bot', to: 'owner', ...(detailTs?.length ? { detail_ts: detailTs } : {}) } };
+      }
+    }
+    store.recordReply(item.id, channel, ts, 'bot');
+    const open = store.stillOpen(item);
+    return { code: 0, output: {
+      ok: true, ts, channel, item_id: item.id, as: 'bot', to: 'owner',
+      ...(detailTs?.length ? { detail_ts: detailTs } : {}),
+      ...(imageResult ? { images: imageResult } : {}),
+      still_open: { conversation: open.conversation.map((i) => i.id), batch: open.batch.map((i) => i.id) },
+    } };
+  }
+
+  // 按事项编号操作：地址从账本里查，调用方不经手频道和 thread。
+  function withItem(id, fn) {
+    let store;
+    try {
+      store = openItems(path.join(baseDir, 'items.sqlite'), { now });
+    } catch {
+      return { code: 1, output: { ok: false, error: 'LEDGER_UNAVAILABLE' } };
+    }
+    const closeAfter = (result) => { store.closeDb(); return result; };
+    const item = store.get(id);
+    if (!item) return closeAfter({ code: 1, output: { ok: false, error: 'ITEM_NOT_FOUND' } });
+    return Promise.resolve(fn(store, item)).then(closeAfter, (err) => { store.closeDb(); throw err; });
+  }
+
+  const rawArgs = argv.filter((a) => a !== '--no-sig');
+  const noSigRequested = rawArgs.length !== argv.length;
+  const [action, ...args] = rawArgs;
+
+  if (action === 'reply-item') {
+    const [id, ...rest] = args;
+    const textParts = [], imagePaths = [];
+    let asOwner = false, toOwner = false, summary = null, planFile = null;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--as-owner') asOwner = true;
+      else if (rest[i] === '--to-owner') toOwner = true;
+      else if (rest[i] === '--summary') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        summary = rest[++i];
+      } else if (rest[i] === '--plan-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        planFile = rest[++i];
+      } else if (rest[i] !== '--image') textParts.push(rest[i]);
+      else if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+      else imagePaths.push(rest[++i]);
+    }
+    if ((asOwner && toOwner) || (summary !== null && !toOwner)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    const planData = planFile ? readPlanFile(planFile) : null;
+    if (planData?.error) return { code: 1, output: { ok: false, ...planData } };
+    return withItem(id, async (store, item) => {
+      const body = stripSignature(textParts.join(' '), OWNER);
+      const scanText = [summary, body, planData?.textForSecretScan].filter(Boolean).join('\n');
+      const rule = findSecret(scanText);
+      const owner = ownerFor(store);
+      // Slack 对一条 Markdown 正文的上限是 12,000 字符；普通回复不截断，交回给助理拆成几条；--to-owner 会自动按段沉进 thread。
+      if (!toOwner && body.length > MARKDOWN_LIMIT - 200) return { code: 1, output: { ok: false, error: 'BODY_TOO_LONG', limit: MARKDOWN_LIMIT - 200, item_id: item.id } };
+      const read = readImages(imagePaths);
+      if (read.error) return { code: 1, output: { ok: false, ...read, item_id: item.id } };
+      if (rule) {
+        // 命中密钥或凭据格式：不发出，这件事转给 Owner 本人处理，并经 bot 私聊告诉他。
+        const config = readLedgerConfig(CONFIG_FILE);
+        const handed = store.handToOwner(item.id, `reply withheld: ${rule}`, addWorkMinutes(now(), config.remindAfterMinutes, config.workHours));
+        const sent = await owner.notifyItem(handed, 'withheld');
+        const notice = noticeOf(sent);
+        await owner.refreshHead(handed, { skipTs: sent.ts ?? null });
+        return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule, item_id: item.id, handed_to_owner: true, notice } };
+      }
+      if (toOwner) {
+        const res = await replyToOwner(store, owner, item, body, read.images, { summary });
+        if (res.code === 0 && planData) await owner.setItemPlan(item, planData.plan);
+        return res;
+      }
+      const who = await speakerFor(owner, store, item, asOwner);
+      if (who.error) return { code: 1, output: { ok: false, error: who.error, item_id: item.id } };
+      const { speaker } = who;
+      const usingOwner = speaker === 'owner';
+      if (planData && usingOwner) return { code: 1, output: { ok: false, error: 'PLAN_REQUIRES_BOT', item_id: item.id } };
+      const token = usingOwner ? TOKEN : BOT_TOKEN;
+      let staged = [];
+      if (read.images.length) {
+        const upload = await stageImages(read.images, token);
+        if (upload.error) return { code: 1, output: { ok: false, error: upload.error, item_id: item.id } };
+        staged = upload.staged;
+      }
+      let channel = null, ts = null, images;
+      const signature = signatureFor(SIGNATURES, item, { asOwner });
+      // 有图片时，正文和图片作为同一条消息发出，图片不再单独成一条只有助理标识的消息（Owner 2026-11-16）。
+      // 以 Owner 的账号发时带上助理标识的小字，bridge 凭它认出这是助理发的；bot 发的不加。
+      const botBlocks = () => {
+        const arr = [];
+        if (body) arr.push({ type: 'markdown', text: body });
+        if (planData) arr.push(planData.block);
+        return arr;
+      };
+      if (staged.length) {
+        const blocks = usingOwner ? signedPayload(item.channel, body, signature).blocks : botBlocks();
+        let shared;
+        try {
+          shared = await slackRead('files.completeUploadExternal', {
+            files: JSON.stringify(staged), channel_id: item.channel, thread_ts: item.thread_ts, blocks: JSON.stringify(blocks),
+          }, token);
+        } catch {
+          shared = { ok: false, error: 'IMAGE_SHARE_FAILED' };
+        }
+        if (shared.ok) {
+          channel = item.channel;
+          ts = await findShareTs(item.channel, item.thread_ts, staged[0].id);
+          if (ts && usingOwner) recordSentTs(ts);
+          images = { ok: true, count: staged.length };
+        } else {
+          // 图文一起发不出去：只发文字，输出里写明图片没发出。
+          images = { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' };
+        }
+      }
+      const failed = (error) => ({ code: 1, output: { ok: false, error, item_id: item.id, ...(images ? { images } : {}) } });
+      if (!channel) {
+        if (speaker === 'bot_dm') {
+          // bot 私聊里交办的事由 bot 回复；发消息的就是助理，不加助理标识。
+          const res = await owner.replyInBotDm(item, body || planData.plan.title, { blocks: planData ? botBlocks() : null });
+          if (!res.sent) return failed(res.reason);
+          ({ channel, ts } = res);
+        } else if (speaker === 'bot') {
+          // 频道里由 bot 发；有 chat:write.public，公开频道不用先加入。
+          const res = await botApi('chat.postMessage', {
+            channel: item.channel, text: body || planData.plan.title, blocks: botBlocks(), thread_ts: item.thread_ts, unfurl_links: false,
+          });
+          if (!res.ok || !res.ts) return failed(botRefused(res.error) || 'SLACK_POST_FAILED');
+          channel = res.channel || item.channel;
+          ts = res.ts;
+        } else {
+          const payload = { ...signedPayload(item.channel, body, signature), thread_ts: item.thread_ts, unfurl_links: false };
+          const res = await slackApi('chat.postMessage', payload);
+          if (!res.ok || !res.ts) return { code: 1, output: { ok: false, error: res.error || 'SLACK_POST_FAILED', item_id: item.id, ...(images ? { images } : {}) } };
+          recordSentTs(res.ts);
+          channel = res.channel || item.channel;
+          ts = res.ts;
+        }
+      }
+      store.recordReply(item.id, channel, ts, usingOwner ? 'owner' : 'bot');
+      const open = store.stillOpen(item);
+      return { code: 0, output: {
+        ok: true, ts, channel, item_id: item.id, as: usingOwner ? 'owner' : 'bot', ...(images ? { images } : {}), ...(planData ? { plan: true } : {}),
+        still_open: { conversation: open.conversation.map((i) => i.id), batch: open.batch.map((i) => i.id) },
+      } };
+    });
+  }
+
+  if (action === 'plan-item') {
+    const [id, ...rest] = args;
+    let planFile = null, text = null, clear = false;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--clear') clear = true;
+      else if (rest[i] === '--plan-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        planFile = rest[++i];
+      } else if (rest[i] === '--text') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        text = rest[++i];
+      } else return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    }
+    if (!id || (!clear && !planFile) || (clear && (planFile || text !== null))) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    const planData = planFile ? readPlanFile(planFile) : null;
+    if (planData?.error) return { code: 1, output: { ok: false, ...planData } };
+    return withItem(id, async (store, item) => {
+      const owner = ownerFor(store);
+      const res = await owner.setItemPlan(item, clear ? null : planData.plan, { text });
+      if (res.reason === 'SECRET_PATTERN') return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule: res.rule, item_id: item.id } };
+      if (!res.updated) return { code: 1, output: { ok: false, error: res.reason || 'PLAN_UPDATE_FAILED', ...(res.detail ? { detail: res.detail } : {}), item_id: item.id } };
+      return { code: 0, output: { ok: true, item_id: item.id, ...(res.channel ? { channel: res.channel } : {}), ...(res.ts ? { ts: res.ts } : {}), ...(res.cleared ? { cleared: true } : {}) } };
+    });
+  }
+
+  if (action === 'thread-item') {
+    const [id] = args;
+    return withItem(id, async (store, item) => {
+      const isSelfDm = Boolean(OWNER.selfDmChannel && item.channel === OWNER.selfDmChannel);
+      const fromTs = isSelfDm ? String(store.selfHandoverStart(item.conversation) ?? item.message_ts) : null;
+      // 不在 thread 里的私聊没有 thread 可读，取这个私聊最近的消息；其余取整个 thread。
+      const plainDm = item.conversation === item.channel;
+      const res = plainDm
+        ? await slackRead('conversations.history', { channel: item.channel, limit: '30', ...(fromTs ? { oldest: fromTs, inclusive: 'true' } : {}) })
+        : await slackRead('conversations.replies', { channel: item.channel, ts: item.thread_ts, limit: '200', ...(fromTs ? { oldest: fromTs, inclusive: 'true' } : {}) });
+      if (!res.ok || !Array.isArray(res.messages)) return { code: 1, output: { ok: false, error: res.error || 'SLACK_READ_FAILED', item_id: item.id } };
+      let list = plainDm ? [...res.messages].reverse() : res.messages;
+      // 自 DM 里只读这个 thread 里 Owner 最早交办的那一条和它之后的内容。
+      if (isSelfDm) {
+        const from = Number(fromTs);
+        list = list.filter((m) => Number(m.ts) >= from);
+      }
+      const names = new Map();
+      for (const user of [...new Set(list.map((m) => m.user).filter(Boolean))].slice(0, 30)) {
+        const info = await slackRead('users.info', { user });
+        names.set(user, (info.ok && (info.user?.real_name || info.user?.name)) || null);
+      }
+      const messages = list.map((m) => ({
+        ts: m.ts, user: m.user || null, name: names.get(m.user) || null, bot: Boolean(m.bot_id),
+        text: m.text || '', ...(m.ts === item.message_ts ? { is_item: true } : {}),
+      }));
+      return { code: 0, output: { ok: true, item_id: item.id, channel: item.channel, thread_ts: item.thread_ts, more: Boolean(res.has_more), messages } };
+    });
+  }
+
+  if (action === 'eyes-item') {
+    const [id] = args;
+    return withItem(id, async (store, item) => {
+      // bot 私聊里交办的事不加：回复本来就由 bot 发在那里。
+      const who = await speakerFor(ownerFor(store), store, item);
+      if (who.speaker === 'bot_dm') return { code: 0, output: { ok: true, item_id: item.id, added: false, not_needed: true } };
+      if (who.error) return { code: 1, output: { ok: false, error: who.error, item_id: item.id } };
+      // 频道里先由 bot 加：它和 Owner 是不同的 Slack 用户，已经有了说明是 bot 自己加的。
+      // 加表情要 bot 在频道里（chat:write.public 只管发消息）；bot 不在的频道由 Owner 的账号加，不为加 eyes 去加入频道
+      // （Owner 2026-11-17：按 Siri 在不在选谁来加）。回复的身份不受影响，仍由 bot 发。
+      if (who.speaker === 'bot') {
+        const res = await botApi('reactions.add', { channel: item.channel, timestamp: item.message_ts, name: 'eyes' });
+        if (res.ok || res.error === 'already_reacted') {
+          store.setEyes(item.id, 'bot');
+          return { code: 0, output: { ok: true, item_id: item.id, added: res.ok, by: 'bot' } };
+        }
+        if (botRefused(res.error) !== 'BOT_NOT_IN_CHANNEL') return { code: 1, output: { ok: false, error: res.error || 'SLACK_REACTION_FAILED', item_id: item.id } };
+      }
+      // Owner 加的和助理加的 eyes 是同一个 Slack 用户；已经有了就不再加。
+      const res = await slackApi('reactions.add', { channel: item.channel, timestamp: item.message_ts, name: 'eyes' });
+      if (res.ok) {
+        store.setEyes(item.id, 'user');
+        return { code: 0, output: { ok: true, item_id: item.id, added: true, by: 'owner' } };
+      }
+      // 已经有了多半是 Owner 自己加的，不记成助理加的，结掉时也不去掉。
+      if (res.error === 'already_reacted') return { code: 0, output: { ok: true, item_id: item.id, added: false } };
+      return { code: 1, output: { ok: false, error: res.error || 'SLACK_REACTION_FAILED', item_id: item.id } };
+    });
+  }
+
+  if (action === 'uneyes-item') {
+    const [id] = args;
+    return withItem(id, async (store, item) => {
+      // 只去掉助理自己加的，谁加的谁去掉（见 owner-channel.mjs 的 removeEyes，bridge 按配置结掉时也用它）。
+      const res = await ownerFor(store).removeEyes(item);
+      if (res.reason === 'not_needed') return { code: 0, output: { ok: true, item_id: item.id, removed: false, not_needed: true } };
+      if (!res.removed) return { code: 1, output: { ok: false, error: res.reason, item_id: item.id } };
+      return { code: 0, output: { ok: true, item_id: item.id, removed: true } };
+    });
+  }
+
+  if (action === 'notify-item') {
+    // 不带 --kind 时是 bot 要问 Owner 的话；--kind 由事项命令内部使用，按事项内容拼通知。
+    const [id, ...rest] = args;
+    const kind = rest[0] === '--kind' ? rest[1] : 'note';
+    const words = (rest[0] === '--kind' ? rest.slice(2) : rest).join(' ').trim();
+    if (!['note', 'approval', 'owner', 'done'].includes(kind) || (kind === 'note' && !words)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    const rule = findSecret(words);
+    if (rule) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule } };
+    return withItem(id, async (store, item) => {
+      const res = await ownerFor(store).notifyItem(item, kind, words);
+      const notice = noticeOf(res);
+      if (notice === 'failed') return { code: 1, output: { ok: false, error: res.reason, item_id: item.id, notice } };
+      return { code: 0, output: { ok: true, item_id: item.id, notice, ...(res.ts ? { ts: res.ts } : {}) } };
+    });
+  }
+
+  if (action === 'mark-item') {
+    const [id, flag, skipTs] = args;
+    if (!id || (flag !== undefined && (flag !== '--skip-ts' || !skipTs))) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    return withItem(id, async (store, item) => {
+      const res = await ownerFor(store).refreshHead(item, { skipTs: skipTs ?? null });
+      const head = res.updated ? 'updated' : ['off', 'not_needed'].includes(res.reason) ? res.reason : 'failed';
+      if (head === 'failed') return { code: 1, output: { ok: false, error: res.reason, item_id: item.id, head } };
+      return { code: 0, output: { ok: true, item_id: item.id, head } };
+    });
+  }
+
+  // 不挂在事项上告诉 Owner 一件事（例行任务、改方法、运行出问题）：bot 私聊里新的一条。
+  // 带 --summary 时主楼只发主题 + 一两行摘要，完整正文发进该消息的 thread（避免长篇报告刷屏）；不带时原样发主楼。
+  if (action === 'tell-owner') {
+    let topic = null, summary = null;
+    const textParts = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--topic') {
+        if (args[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        topic = args[++i];
+      } else if (args[i] === '--summary') {
+        if (args[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        summary = args[++i];
+      } else {
+        textParts.push(args[i]);
+      }
+    }
+    const body = stripSignature(textParts.join(' '), OWNER);
+    const cleanTopic = topic ? topic.replace(/\s+/g, ' ').trim() : '';
+    const cleanSummary = summary ? summary.trim() : null;
+    if (!cleanTopic || !body) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    if (findSecret(`${cleanTopic}\n${cleanSummary || ''}\n${body}`)) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN' } };
+    if (cleanSummary && cleanSummary.length > 1000) return { code: 1, output: { ok: false, error: 'SUMMARY_TOO_LONG', limit: 1000 } };
+    if (!cleanSummary && isLongForTopLevel(body)) {
+      return { code: 1, output: { ok: false, error: 'SUMMARY_REQUIRED', limit: TOP_LEVEL_INLINE_LIMIT, max_lines: TOP_LEVEL_INLINE_MAX_LINES } };
+    }
+    let store;
+    try {
+      store = openItems(path.join(baseDir, 'items.sqlite'), { now });
+    } catch {
+      return { code: 1, output: { ok: false, error: 'LEDGER_UNAVAILABLE' } };
+    }
+    try {
+      const owner = ownerFor(store);
+      if (!owner.enabled()) return { code: 1, output: { ok: false, error: 'OWNER_CHANNEL_OFF' } };
+      // 主题自带状态图标（如 🟢/🟡/🔴）时不重复叠加 📝。
+      const titleLine = /^[\p{Extended_Pictographic}]/u.test(cleanTopic) ? `**${cleanTopic}**` : `**📝 ${cleanTopic}**`;
+      const res = cleanSummary
+        ? await owner.tell(`${titleLine}\n${cleanSummary}`, { detail: body })
+        : await owner.tell(`${titleLine}\n\n${body}`);
+      if (!res.sent) return { code: 1, output: { ok: false, error: res.reason } };
+      if (res.detailError) return { code: 1, output: { ok: false, error: res.detailError, ts: res.ts, ...(res.detailTs?.length ? { detail_ts: res.detailTs } : {}) } };
+      return { code: 0, output: { ok: true, ts: res.ts, ...(res.detailTs?.length ? { detail_ts: res.detailTs } : {}) } };
+    } finally {
+      store.closeDb();
+    }
+  }
+
+  if (action === 'reply' || action === 'send') {
+    const asOwner = args.includes('--as-owner');
+    const [channel, thread_ts, ...textParts] = args.filter((a) => a !== '--as-owner');
+    if (!channel || !thread_ts) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    const cleanBody = stripSignature(textParts.join(' '), OWNER);
+    const rule = findSecret(cleanBody);
+    if (rule) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule } };
+    const chunks = splitBody(cleanBody, MARKDOWN_LIMIT - 200);
+    const inThread = thread_ts !== '-' && thread_ts !== 'null';
+
+    // 助理标识不能由调用方关掉；只有发给 Sherlock 的私聊不带。
+    const omitSignature = OWNER.unsignedDmChannels.includes(channel);
+
+    // 不挂在事项上的消息（例行日报这类）和 reply-item 用同一条身份规则：
+    // channelIdentity 为 "bot" 时频道里由 bot 发，私聊仍以 Owner 的账号发并带标识；--as-owner 是 Owner 明确要求的一次性例外。
+    if (!omitSignature && !asOwner && ledgerConfig.channelIdentity === 'bot') {
+      let store;
+      try {
+        store = openItems(path.join(baseDir, 'items.sqlite'), { now });
+      } catch {
+        return { code: 1, output: { ok: false, error: 'LEDGER_UNAVAILABLE' } };
+      }
+      let kind;
+      try {
+        kind = await conversationKind(store, channel);
+      } finally {
+        store.closeDb();
+      }
+      if (!kind) return { code: 1, output: { ok: false, error: 'CONVERSATION_KIND_UNKNOWN' } };
+      if (kind === 'channel') {
+        if (!BOT_TOKEN) return { code: 1, output: { ok: false, error: 'BOT_UNAVAILABLE' } };
+        const sentTs = [];
+        let sentChannel = channel;
+        for (let i = 0; i < chunks.length; i++) {
+          const targetThread = inThread ? thread_ts : (i > 0 ? sentTs[0] : null);
+          const res = await botApi('chat.postMessage', {
+            channel, text: chunks[i], blocks: [{ type: 'markdown', text: chunks[i] }], unfurl_links: false, ...(targetThread ? { thread_ts: targetThread } : {}),
+          });
+          if (!res.ok || !res.ts) {
+            return { code: 1, output: {
+              ok: false, error: botRefused(res.error) || 'SLACK_POST_FAILED', as: 'bot',
+              ...(sentTs.length ? { ts: sentTs[0], channel: sentChannel, parts: sentTs } : {}),
+            } };
+          }
+          sentTs.push(res.ts);
+          if (i === 0 && res.channel) sentChannel = res.channel;
+        }
+        return { code: 0, output: {
+          ok: true, ts: sentTs[0], channel: sentChannel, as: 'bot',
+          ...(sentTs.length > 1 ? { parts: sentTs } : {}),
+        } };
+      }
+    }
+    const sentTs = [];
+    let sentChannel = channel;
+    const signature = signatureFor(SIGNATURES, null, { asOwner });
+    for (let i = 0; i < chunks.length; i++) {
+      const payload = omitSignature ? { channel, text: chunks[i] } : signedPayload(channel, chunks[i], signature);
+      const targetThread = inThread ? thread_ts : (i > 0 ? sentTs[0] : null);
+      if (targetThread) payload.thread_ts = targetThread;
+      payload.unfurl_links = false;
+      const res = await slackApi('chat.postMessage', payload);
+      if (res.ok && res.ts) {
+        recordSentTs(res.ts);
+        sentTs.push(res.ts);
+        if (i === 0 && res.channel) sentChannel = res.channel;
+        continue;
+      }
+      if (i === 0) {
+        const output = { ok: res.ok, ts: res.ts, channel: res.channel, omitSignature, error: res.error, as: 'owner' };
+        if (noSigRequested && !omitSignature) output.noSigIgnored = true;
+        return { code: 0, output };
+      }
+      return { code: 1, output: {
+        ok: false, ts: sentTs[0], channel: sentChannel, parts: sentTs, omitSignature, error: res.error || 'SLACK_POST_FAILED', as: 'owner',
+      } };
+    }
+    const output = {
+      ok: true, ts: sentTs[0], channel: sentChannel, omitSignature, error: undefined, as: 'owner',
+      ...(sentTs.length > 1 ? { parts: sentTs } : {}),
+    };
+    if (noSigRequested && !omitSignature) output.noSigIgnored = true;
+    return { code: 0, output };
+  }
+
+  if (action === 'update') {
+    const [channel, ts, ...rest] = args;
+    const textParts = [];
+    let planFile = null;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--plan-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        planFile = rest[++i];
+      } else textParts.push(rest[i]);
+    }
+    const cleanBody = stripSignature(textParts.join(' '), OWNER);
+    if (!channel || !ts || (!cleanBody && !planFile)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    const planData = planFile ? readPlanFile(planFile) : null;
+    if (planData?.error) return { code: 1, output: { ok: false, ...planData } };
+    const rule = findSecret([cleanBody, planData?.textForSecretScan].filter(Boolean).join('\n'));
+    if (rule) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule } };
+    if (cleanBody.length > MARKDOWN_LIMIT - 200) return { code: 1, output: { ok: false, error: 'BODY_TOO_LONG', limit: MARKDOWN_LIMIT - 200 } };
+    if (!BOT_TOKEN) return { code: 1, output: { ok: false, error: 'BOT_UNAVAILABLE' } };
+    const blocks = [];
+    if (cleanBody) blocks.push({ type: 'markdown', text: cleanBody });
+    if (planData) blocks.push(planData.block);
+    // 只用 bot 身份调用 chat.update，Slack 侧保证只能改 bot 自己发出的消息，不回退到 Owner 的账号。
+    const res = await botApi('chat.update', {
+      channel, ts, text: previewText(cleanBody || planData.plan.title), blocks,
+    });
+    if (!res.ok) return { code: 1, output: { ok: false, error: botRefused(res.error) || 'SLACK_UPDATE_FAILED', as: 'bot' } };
+    return { code: 0, output: { ok: true, ts: res.ts || ts, channel: res.channel || channel, as: 'bot', ...(planData ? { plan: true } : {}) } };
+  }
+
+  if (action === 'react' || action === 'unreact') {
+    const [channel, timestamp, name] = args;
+    if (!channel || !timestamp || !name) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    const method = action === 'react' ? 'reactions.add' : 'reactions.remove';
+    const res = await slackApi(method, { channel, timestamp, name: name.replace(/:/g, '') });
+    return { code: 0, output: { ok: res.ok, error: res.error } };
+  }
+
+  return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  let result;
+  try {
+    result = await runCli(process.argv.slice(2));
+  } catch {
+    // 不打印异常内容，避免把请求细节带进输出。
+    result = { code: 1, output: { ok: false, error: 'SLACK_REQUEST_FAILED' } };
+  }
+  if (result.usage) console.error(USAGE);
+  console.log(JSON.stringify(result.output));
+  process.exitCode = result.code;
+}

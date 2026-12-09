@@ -1,0 +1,12 @@
+{
+  "tests": 142,
+  "pass": 142,
+  "fail": 0,
+  "cancelled": 0,
+  "skipped": 0,
+  "todo": 0,
+  "duration_ms": 931.098209,
+  "syntax_checks": 14,
+  "syntax_failures": 0,
+  "exit_code": 0
+}
