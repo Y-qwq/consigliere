@@ -47,7 +47,21 @@ export async function waitForUpstream(upstream, { date = sgDate(), pollMs = 300_
     }
     if (todays.length === 0) return `${name}今天没有运行记录，照常开始`
     const done = todays.find((r) => r.status === 'completed')
-    if (done) return `${name}今天已完成（${done.completed_at ?? '时间不明'}）`
+    if (done) {
+      if (!done.issue_id) return `${name}今天已完成（${done.completed_at ?? '时间不明'}）`
+      try {
+        const issueOut = run(cli, ['--profile', profile, '--workspace-id', workspaceId, 'issue', 'get', done.issue_id, '--output', 'json'], { encoding: 'utf8' })
+        const issue = JSON.parse(issueOut)
+        const issueStatus = issue?.status ?? issue?.issue?.status
+        if (issueStatus === 'done') return `${name}今天已完成（${done.completed_at ?? '时间不明'}，关联任务已完成）`
+        if (issueStatus === 'cancelled') return `${name}今天的关联任务已取消，照常开始；核对团队 brain 时注意它今天未完成`
+      } catch (error) {
+        return `${name}关联任务状态读取失败（${String(error.message ?? error).split('\n')[0]}），照常开始；核对团队 brain 时以线上为准`
+      }
+      if (Date.now() >= deadline) return `${name}等了 ${maxMinutes} 分钟关联任务仍未完成，照常开始；核对团队 brain 时注意它可能还在写`
+      await sleep(pollMs)
+      continue
+    }
     if (todays.some((r) => r.status === 'failed')) return `${name}今天运行失败，照常开始；核对团队 brain 时注意它今天没整理`
     if (Date.now() >= deadline) return `${name}等了 ${maxMinutes} 分钟仍未完成，照常开始；核对团队 brain 时注意它可能还在写`
     await sleep(pollMs)

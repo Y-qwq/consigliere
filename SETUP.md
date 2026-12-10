@@ -91,7 +91,7 @@
 - 任务 prompt 必须包含完整闭环：
   1. 开头运行 `node ~/Brain/scripts/brain-daily.mjs prepare --runner t3-code`，读取返回的 JSON（含 `status`、`runId`、`report`、`upstream`、`before`）。若 `status` 为 `skipped` 直接停止，**不要**调 `finish`（避免误删正在运行实例的锁）。
   2. 拿到 `status: "ready"` 后，按 `~/Brain/AGENTS.md` + `system/operations/maintain.md` 执行增量整理，把报告写入 `prepare` 返回的 `report` 路径（若配置了本机授权说明文件，在 prompt 中一并读取）。
-  3. 本次 `ready` 运行结束前（无论成功失败），务必带本次 `runId` 调用 `node ~/Brain/scripts/brain-daily.mjs finish --exit-code <0|1> --run-id <runId>` 写入 `~/.brain/daily/last-run.json` 并释放锁；手动验收时确认 `reportWritten: true`。
+  3. 本次 `ready` 运行结束前（无论成功失败），务必带本次 `runId` 调用 `node ~/Brain/scripts/brain-daily.mjs finish --exit-code <0|1> --run-id <runId>` 写入 `~/.brain/daily/last-run.json` 并释放锁；手动验收时除确认 `reportWritten: true` 与本次 `runId` 一致外，务必点开报告核对实际已采集的来源与缺口（确保没有静默权限失效）。
 
 ### 方式 B：macOS `launchd` + 任意本机 Agent CLI
 - 在 `~/.brain/config.json` 的 `daily` 段**必须**补充 `agent`（方式 B/C 执行 `run` 时强制需要 `daily.agent.command`）：
@@ -121,9 +121,25 @@
    - 在 `multica/skills/` 下基于 `personal.example/SKILL.md` 建立你的个人覆盖层 Skill（名称 `assistant-personal`，填好 `$NODE`、`$ASSISTANT_HOME`、你的 Multica 用户名、Brain 路径与私有运行时仓库名），并与通用 Skill `assistant`（`multica/skills/assistant/SKILL.md`）一起发布到 Multica。
    - **首次发布到线上前**：将 `multica/skills/assistant/SKILL.md` 与各 Agent 指令里的 `{{owner}}` / `{{assistant}}` 渲染替换成你的真实名字与助理名（Guard 在 `adopt` / `sync` 时也会按渲染后的内容与线上比对）。
 2. 在 Slack 创建一个个人 App：直接复制 [runtime/templates/slack-app-manifest.json](runtime/templates/slack-app-manifest.json)，把其中的 `{{OWNER}}` 与 `{{ASSISTANT}}` 替换成你的名字和助理名，在 Slack App 后台选择 **Create New App → From a manifest** 一键导入（已按运行时实际调用过滤为最小权限集）。
-   - 安装到工作区后，在 App 后台 **Basic Information → App-Level Tokens** 单独生成一个带 `connections:write` 权限的 App-Level Token（`xapp-...`），连同 Bot Token（`xoxb-...`）和 User Token（`xoxp-...`）写入本机 `~/.consigliere/slack-bridge/secrets.json`（键名见 `templates/slack-bridge.env.example`，权限 `chmod 600`，**永不入库**）。
-3. 把私有运行时仓库里的 `slack/ingress/payload/*.mjs` 安装到本机运行目录 `~/.consigliere/slack-bridge/`，按 [runtime/templates/slack-bridge.config.json.example](runtime/templates/slack-bridge.config.json.example) 填写 `config.json`（务必填好 `owner.userId`、`owner.selfDmChannel`、`owner.assistant.botUserId`、`ledger`、`multica`、`guard.repo` 与 `guard.targets`）。
-   - **`owner.selfDmChannel` 不要漏填**：`thread-item` 依赖它裁掉你自 DM 中早于交办的内容，防止读取历史私密自记。
+   - 安装到工作区（若工作区开启应用审批需等管理员通过）后，在 App 后台 **Basic Information → App-Level Tokens** 单独生成一个带 `connections:write` 权限的 App-Level Token（`xapp-...`），连同 Bot Token（`xoxb-...`）和 User Token（`xoxp-...`）写入本机 `~/.consigliere/slack-bridge/secrets.json`（键名见 `templates/slack-bridge.env.example`，权限 `chmod 600`，**永不入库**）。
+   - **获取三个 Slack 身份 ID**：
+     - `owner.userId`：用 User Token 调 `curl -s https://slack.com/api/auth.test -H "Authorization: Bearer $SLACK_USER_TOKEN"` 取 `user_id`；
+     - `owner.assistant.botUserId`：用 Bot Token 调同一个 `auth.test` 取 `user_id`；
+     - `owner.selfDmChannel`：在 Slack 打开**你与自己的 DM** → 右键任意消息 **Copy link** → 取 URL 里 `/archives/D.../` 这一段 `D...`（不要漏填，`thread-item` 依赖它裁掉自 DM 中早于交办的历史记录）。
+3. **首次在 Multica 发布 Skill 与创建 Agent**：
+   ```bash
+   # 1) 确认本机 runtime ID
+   multica --profile <profile> --workspace-id <workspace-uuid> runtime list --output json
+   # 2) 创建通用 Skill 与个人覆盖层 Skill（内容须为 {{owner}}/{{assistant}} 渲染后的完整文本）
+   multica --profile <profile> --workspace-id <workspace-uuid> skill create --name assistant --content-file /tmp/assistant.rendered.md --output json
+   multica --profile <profile> --workspace-id <workspace-uuid> skill create --name assistant-personal --content-file /tmp/assistant-personal.rendered.md --output json
+   # 3) 创建个人主脑（共享工作区务必加 --permission-mode private）并绑定两个 Skill
+   multica --profile <profile> --workspace-id <workspace-uuid> agent create --name "<Owner>'s <Assistant>" --runtime-id <runtime-uuid> --instructions "$(cat /tmp/chief.rendered.md)" --permission-mode private --output json
+   multica --profile <profile> --workspace-id <workspace-uuid> agent skills add <agent-uuid> --skill-ids <assistant-skill-uuid>,<personal-skill-uuid> --output json
+   # 4) 查询 agentId / skillId 填入 config.json
+   multica --profile <profile> --workspace-id <workspace-uuid> agent list --output json
+   ```
+4. 把私有运行时仓库里的 `slack/ingress/payload/*.mjs` 安装到本机运行目录 `~/.consigliere/slack-bridge/`，按 [runtime/templates/slack-bridge.config.json.example](runtime/templates/slack-bridge.config.json.example) 填写 `config.json`（务必填好 `owner`、`ledger`、`multica`、`routines`、`guard.repo` 与 `guard.targets`）。
 
 ### 3.2 选择 Multica 工作区形态
 - **独立个人工作区（默认推荐，隐私边界最清晰）**
@@ -142,7 +158,16 @@
    node ~/.consigliere/slack-bridge/guard-cli.mjs adopt <target-name> --checkout ~/Repos/my-consigliere-runtime
    ```
    > **注意**：`guard-cli.mjs check` 会跳过尚未 `adopt` 的目标，所以空数组 `[]` 只有在所有目标都已成功 `adopt` 后才代表健康；此外 `check` 发现漂移时会主动写回线上恢复基线。
-4. 通过 macOS LaunchAgent 或进程管理器常驻运行 `node ~/.consigliere/slack-bridge/bridge.mjs`，确认日志出现 `Connected to Slack Socket Mode!` 且 `guard-cli.mjs check` 返回 `{"ok":true,"results":[]}`。
+4. **安装并启动 Bridge 常驻服务（macOS `launchd`）**：
+   - 复制 [runtime/templates/bridge.launchagent.plist.example](runtime/templates/bridge.launchagent.plist.example) 到 `~/Library/LaunchAgents/com.consigliere.slack-bridge.plist`，把其中的 `/Users/user` 和 Node 24+ 路径替换为你本机实际路径（`which node`），执行：
+     ```bash
+     mkdir -p ~/Library/LaunchAgents
+     launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.consigliere.slack-bridge.plist
+     launchctl print "gui/$(id -u)/com.consigliere.slack-bridge" | grep -E "state =|pid ="
+     tail -n 20 ~/.consigliere/slack-bridge/bridge.log
+     ```
+   - 确认日志出现 `Connected to Slack Socket Mode!` 且 `guard-cli.mjs check` 返回 `{"ok":true,"results":[]}`（重启/卸载分别用 `launchctl kickstart -k` / `launchctl bootout`）。
+   - 若同时在 Mac 上跑 Multica 本机执行器，建议将 `multica daemon` 也配置登录自启。
 5. 按下方 **Step 4** 跑一遍 5 分钟端到端冒烟验证。
 
 ---
