@@ -10,7 +10,7 @@ const payloadDir = path.join(here, '..', 'payload');
 const { runCli, findSecret } = await import(pathToFileURL(path.join(payloadDir, 'slack-cli.mjs')));
 const { openItems } = await import(pathToFileURL(path.join(payloadDir, 'items.mjs')));
 const { runItemCommand } = await import(pathToFileURL(path.join(payloadDir, 'item-cli.mjs')));
-const { buildPlanBlock } = await import(pathToFileURL(path.join(payloadDir, 'owner-channel.mjs')));
+const { buildPlanBlock, buildContainerBlocks } = await import(pathToFileURL(path.join(payloadDir, 'owner-channel.mjs')));
 
 const SIG_AUTOPILOT = "✦ Owner's Siri · AI Autopilot";
 const SIG_TRIGGERED = "✦ Owner's Siri · Triggered by Owner";
@@ -1433,4 +1433,129 @@ test('plan-item embeds and updates live plan block in Bot DM head card and Bot D
   const usageRes = await f.cli('plan-item', String(dmItem.id), '--clear', '--text', 'nope');
   assert.equal(usageRes.code, 1);
   assert.equal(usageRes.output.error, 'USAGE');
+});
+
+test('buildContainerBlocks validates schema, converts inline rich text, and extracts full JSON for secret scanning', () => {
+  const single = buildContainerBlocks({
+    title: '完整依据与链接',
+    subtitle: '共 2 项',
+    text: '主结论：**已核实**（见 `owner-channel.mjs`）',
+    items: [
+      '代码审查通过：[PR #2629](https://example.com/pr/2629)（`90cd16bf`）',
+      '**前置核实**：无阻塞项',
+    ],
+  }, { blockIdPrefix: 'cnt_fixed' });
+  assert.equal(single.error, undefined);
+  assert.equal(single.title, '完整依据与链接');
+  assert.equal(single.blocks.length, 1);
+  const [block] = single.blocks;
+  assert.equal(block.type, 'container');
+  assert.equal(block.block_id, 'cnt_fixed');
+  assert.deepEqual(block.title, { type: 'plain_text', text: '完整依据与链接', emoji: true });
+  assert.deepEqual(block.subtitle, { type: 'plain_text', text: '共 2 项', emoji: true });
+  assert.equal(block.is_collapsible, true);
+  assert.equal(block.default_collapsed, true);
+  assert.equal(block.child_blocks.length, 1);
+  assert.equal(block.child_blocks[0].type, 'rich_text');
+  assert.deepEqual(block.child_blocks[0].elements.map((e) => e.type), ['rich_text_section', 'rich_text_list']);
+  const firstItemEls = block.child_blocks[0].elements[1].elements[0].elements;
+  assert.deepEqual(firstItemEls.find((e) => e.type === 'link'), { type: 'link', url: 'https://example.com/pr/2629', text: 'PR #2629' });
+  assert.deepEqual(firstItemEls.find((e) => e.style?.code), { type: 'text', text: '90cd16bf', style: { code: true } });
+  assert.match(single.textForSecretScan, /完整依据与链接.*PR #2629.*90cd16bf/s);
+
+  // 支持多容器数组与原生 child_blocks，且 is_collapsible: false 时不带 default_collapsed。
+  const multi = buildContainerBlocks([
+    { title: '块 1', is_collapsible: false, child_blocks: [{ type: 'section', text: { type: 'mrkdwn', text: '*明细*' } }] },
+    { title: '块 2', collapsed: false, text: '展开展示' },
+  ], { blockIdPrefix: 'cnt_arr' });
+  assert.equal(multi.error, undefined);
+  assert.deepEqual(multi.blocks.map((b) => [b.block_id, b.is_collapsible, b.default_collapsed]), [
+    ['cnt_arr_0', false, undefined],
+    ['cnt_arr_1', true, false],
+  ]);
+
+  // 校验边界：不支持的 child_blocks 类型（如 markdown）、超量 child_blocks、空内容、超长 title、超量容器均拒绝。
+  assert.equal(buildContainerBlocks({ title: 'x', child_blocks: [{ type: 'markdown', text: 'no' }] }).error, 'INVALID_CONTAINER');
+  assert.equal(buildContainerBlocks({ title: 'x', child_blocks: Array.from({ length: 11 }, () => ({ type: 'divider' })) }).error, 'INVALID_CONTAINER');
+  assert.equal(buildContainerBlocks({ title: 'x' }).error, 'INVALID_CONTAINER');
+  assert.equal(buildContainerBlocks({ title: 'a'.repeat(151), text: 'ok' }).error, 'INVALID_CONTAINER');
+  assert.equal(buildContainerBlocks([]).error, 'INVALID_CONTAINER');
+  assert.equal(buildContainerBlocks(Array.from({ length: 6 }, (_, i) => ({ title: `c${i}`, text: 'x' }))).error, 'INVALID_CONTAINER');
+});
+
+test('reply-item, update, and tell-owner support --container-file on bot messages with secret scanning', async (t) => {
+  const f = fixture(t, {
+    bot: true,
+    ledger: { channelIdentity: 'bot' },
+    slack: (call) => {
+      if (call.method === 'conversations.info') return { ok: true, channel: { id: call.body.channel, name: 'chan', is_channel: true, is_im: false, is_mpim: false } };
+      if (call.method === 'conversations.open') return { ok: true, channel: { id: 'DFAKEBOT01' } };
+      if (call.method === 'chat.update') return { ok: true, ts: call.body.ts, channel: call.body.channel };
+      if (call.method === 'chat.getPermalink') return { ok: true, permalink: 'https://example.slack.com/archives/C1/p1' };
+      if (call.method === 'users.info') return { ok: true, user: { real_name: 'Synthetic Asker' } };
+      return { ok: true, ts: '920.1', channel: call.body.channel };
+    },
+  });
+  const containerPath = path.join(f.baseDir, 'container.json');
+  fs.writeFileSync(containerPath, JSON.stringify({
+    title: '证据与排查明细',
+    items: ['命中模块：`owner-channel.mjs`', '参考链接：[说明](https://example.com/doc)'],
+  }));
+  const planPath = path.join(f.baseDir, 'plan.json');
+  fs.writeFileSync(planPath, JSON.stringify({
+    title: '执行进度',
+    tasks: [{ task_id: 's1', title: '汇总结果', status: 'complete' }],
+  }));
+
+  // 1) 频道 bot 回复：可与正文 + --plan-file 自由组合（markdown -> plan -> container）。
+  const res = await f.cli('reply-item', String(f.item.id), '核心结论已就绪', '--plan-file', planPath, '--container-file', containerPath);
+  assert.equal(res.code, 0);
+  assert.deepEqual([res.output.plan, res.output.container], [true, true]);
+  const posted = f.calls.filter((c) => c.method === 'chat.postMessage').at(-1);
+  assert.deepEqual(posted.body.blocks.map((b) => b.type), ['markdown', 'plan', 'container']);
+  assert.equal(posted.body.blocks[2].title.text, '证据与排查明细');
+
+  // 2) update 支持原地刷新 container（可与 --plan-file 同用，或仅传 --container-file）且生成新的 block_id。
+  const up = await f.cli('update', 'CFAKECHAN1', '920.1', '--container-file', containerPath);
+  assert.equal(up.code, 0);
+  assert.equal(up.output.container, true);
+  const updated = f.calls.filter((c) => c.method === 'chat.update').at(-1);
+  assert.deepEqual(updated.body.blocks.map((b) => b.type), ['container']);
+  assert.notEqual(updated.body.blocks[0].block_id, posted.body.blocks[2].block_id);
+
+  // 3) Bot DM 回复与 --to-owner 也支持 --container-file。
+  const toOwnerRes = await f.cli('reply-item', String(f.item.id), '简短结论', '--to-owner', '--container-file', containerPath);
+  assert.equal(toOwnerRes.code, 0);
+  assert.equal(toOwnerRes.output.container, true);
+  const privatePost = f.calls.filter((c) => c.method === 'chat.postMessage').at(-1);
+  assert.equal(privatePost.body.channel, 'DFAKEBOT01');
+  assert.deepEqual(privatePost.body.blocks.map((b) => b.type), ['markdown', 'container']);
+
+  // 4) tell-owner 支持 --container-file（可搭配正文或单独用容器承载细节）。
+  const told = await f.cli('tell-owner', '--topic', '🟢 巡检汇总', '--container-file', containerPath, '一切正常');
+  assert.equal(told.code, 0);
+  assert.equal(told.output.container, true);
+  const tellPost = f.calls.filter((c) => c.method === 'chat.postMessage').at(-1);
+  assert.deepEqual(tellPost.body.blocks.map((b) => b.type), ['markdown', 'container']);
+
+  // 5) --as-owner（个人账号身份）不支持 container 块，明确报 CONTAINER_REQUIRES_BOT。
+  const asOwnerRes = await f.cli('reply-item', String(f.item.id), '测试', '--as-owner', '--container-file', containerPath);
+  assert.equal(asOwnerRes.code, 1);
+  assert.equal(asOwnerRes.output.error, 'CONTAINER_REQUIRES_BOT');
+
+  // 6) container 内含疑似密钥（含原生 child_blocks）会被出站扫描拦截。
+  const secretContainer = path.join(f.baseDir, 'secret-container.json');
+  fs.writeFileSync(secretContainer, JSON.stringify({
+    title: '明细',
+    child_blocks: [{ type: 'section', text: { type: 'mrkdwn', text: `leak ${fakeToken}` } }],
+  }));
+  const blockedReply = await f.cli('reply-item', String(f.item.id), '安全正文', '--container-file', secretContainer);
+  assert.equal(blockedReply.code, 2);
+  assert.equal(blockedReply.output.error, 'SECRET_PATTERN');
+  const blockedTell = await f.cli('tell-owner', '--topic', '巡检', '--container-file', secretContainer, '安全正文');
+  assert.equal(blockedTell.code, 2);
+  assert.equal(blockedTell.output.error, 'SECRET_PATTERN');
+  const blockedUpdate = await f.cli('update', 'CFAKECHAN1', '920.1', '--container-file', secretContainer);
+  assert.equal(blockedUpdate.code, 2);
+  assert.equal(blockedUpdate.output.error, 'SECRET_PATTERN');
 });

@@ -2,13 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { openItems, readLedgerConfig, readOwnerConfig, addWorkMinutes } from './items.mjs';
-import { createOwnerChannel, findSecret, buildPlanBlock, OWNER_CHANNEL, MARKDOWN_LIMIT, TOP_LEVEL_INLINE_LIMIT, TOP_LEVEL_INLINE_MAX_LINES, isLongForTopLevel } from './owner-channel.mjs';
+import { createOwnerChannel, findSecret, buildPlanBlock, buildContainerBlocks, OWNER_CHANNEL, MARKDOWN_LIMIT, TOP_LEVEL_INLINE_LIMIT, TOP_LEVEL_INLINE_MAX_LINES, isLongForTopLevel } from './owner-channel.mjs';
 
 const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const USAGE = `Usage: node slack-cli.mjs <command>
-  reply-item <item-id> <text...> [--image <path>]... [--plan-file <json>] [--as-owner | --to-owner [--summary <short summary>]]
-                                     reply in the thread of a ledger item; images go in the same message; --plan-file embeds a native Slack plan block (bot replies only).
+  reply-item <item-id> [text...] [--image <path>]... [--plan-file <json>] [--container-file <json>] [--as-owner | --to-owner [--summary <short summary>]]
+                                     reply in the thread of a ledger item; images go in the same message; --plan-file / --container-file embed native Slack plan / collapsible container blocks (bot replies only).
                                      channels: by the bot when ledger.channelIdentity is "bot"; DMs: as the owner, signed.
                                      --as-owner: as the owner this once, only when the owner said so
                                      --to-owner: not in the thread; the bot sends it to the owner in the bot's DM, when the owner asked for it privately;
@@ -23,9 +23,9 @@ const USAGE = `Usage: node slack-cli.mjs <command>
                                      rewrite the item's first notice to its current state (used by item-cli)
   reply|send <channel> <thread_ts|-> <text...> [--as-owner]
                                      post without a ledger item (routine reports); same identity rule as reply-item; splits overlong bodies into the same message's thread
-  update <channel> <ts> [text...] [--plan-file <json>]
-                                     edit a bot-authored message in place; supports embedding/refreshing a native Slack plan block
-  tell-owner --topic <topic> [--summary <short summary>] <text...>
+  update <channel> <ts> [text...] [--plan-file <json>] [--container-file <json>]
+                                     edit a bot-authored message in place; supports embedding/refreshing native Slack plan and container blocks
+  tell-owner --topic <topic> [--summary <short summary>] [--container-file <json>] [text...]
                                      tell the owner something not tied to an item, in the bot's DM (routine reports, rule changes).
                                      bodies over 300 chars or 5 lines require --summary (posts summary at top level and full text in thread)
   react|unreact <channel> <timestamp> <name>`;
@@ -46,6 +46,24 @@ function readPlanFile(filePath) {
   const built = buildPlanBlock(parsed);
   if (built.error) return { ...built, path: filePath };
   return { plan: parsed, block: built.block, textForSecretScan: built.textForSecretScan };
+}
+
+function readContainerFile(filePath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return { error: 'CONTAINER_NOT_FOUND', path: filePath };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { error: 'INVALID_CONTAINER', detail: 'container file is not valid JSON', path: filePath };
+  }
+  const built = buildContainerBlocks(parsed);
+  if (built.error) return { ...built, path: filePath };
+  return { blocks: built.blocks, title: built.title, textForSecretScan: built.textForSecretScan };
 }
 
 // 发出前检查的密钥与凭据格式在 owner-channel.mjs 里，bot 私聊的通知也用同一套。
@@ -285,7 +303,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   // Owner 要求私发给他：不回原 thread，由 bot 发到 bot 私聊，作为新的一条（Owner 2026-11-17：在频道里说"查一下并私发给我"）。
   // 正文偏长（>300 字或 >5 行）时必须传 --summary，主楼只发摘要，完整正文（及图片）发进该主楼的 thread，避免私聊刷屏。
   // 结掉时不再另外告诉 Owner：结果已经在他私聊里了。
-  async function replyToOwner(store, owner, item, body, images, { summary = null } = {}) {
+  async function replyToOwner(store, owner, item, body, images, { summary = null, containerBlocks = null } = {}) {
     if (!owner.enabled()) return { code: 1, output: { ok: false, error: 'OWNER_CHANNEL_OFF', item_id: item.id } };
     const cleanSummary = summary ? summary.trim() : null;
     if (cleanSummary && cleanSummary.length > 1000) return { code: 1, output: { ok: false, error: 'SUMMARY_TOO_LONG', limit: 1000, item_id: item.id } };
@@ -302,14 +320,16 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       if (!ch) return { code: 1, output: { ok: false, error: 'OWNER_CHANNEL_UNAVAILABLE', item_id: item.id } };
 
       if (splitToThread) {
-        const headRes = await owner.postPrivateHead(item, cleanSummary);
+        const headRes = await owner.postPrivateHead(item, cleanSummary, { extraBlocks: containerBlocks });
         if (!headRes.sent) return { code: 1, output: { ok: false, error: headRes.reason, item_id: item.id } };
         ({ channel, ts } = headRes);
-        const bodyChunks = splitBody(body, MARKDOWN_LIMIT - 200);
+        const bodyChunks = body ? splitBody(body, MARKDOWN_LIMIT - 200) : [];
         try {
-          shared = await slackRead('files.completeUploadExternal', {
-            files: JSON.stringify(upload.staged), channel_id: ch, thread_ts: ts, blocks: JSON.stringify([{ type: 'markdown', text: bodyChunks[0] }]),
-          }, BOT_TOKEN);
+          const shareParams = {
+            files: JSON.stringify(upload.staged), channel_id: ch, thread_ts: ts,
+            ...(bodyChunks[0] ? { blocks: JSON.stringify([{ type: 'markdown', text: bodyChunks[0] }]) } : {}),
+          };
+          shared = await slackRead('files.completeUploadExternal', shareParams, BOT_TOKEN);
         } catch {
           shared = { ok: false, error: 'IMAGE_SHARE_FAILED' };
         }
@@ -330,8 +350,9 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
         }
       } else {
         try {
+          const inlineBlocks = [{ type: 'markdown', text: await owner.privateText(item, body) }, ...(containerBlocks || [])];
           shared = await slackRead('files.completeUploadExternal', {
-            files: JSON.stringify(upload.staged), channel_id: ch, blocks: JSON.stringify([{ type: 'markdown', text: await owner.privateText(item, body) }]),
+            files: JSON.stringify(upload.staged), channel_id: ch, blocks: JSON.stringify(inlineBlocks),
           }, BOT_TOKEN);
         } catch {
           shared = { ok: false, error: 'IMAGE_SHARE_FAILED' };
@@ -350,7 +371,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
 
     const imageResult = shared ? (shared.ok ? { ok: true, count: images.length } : { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' }) : undefined;
     if (!channel) {
-      const res = await owner.sendPrivately(item, body, { summary: cleanSummary });
+      const res = await owner.sendPrivately(item, body, { summary: cleanSummary, extraBlocks: containerBlocks });
       if (!res.sent) return { code: 1, output: { ok: false, error: res.reason, item_id: item.id, ...(imageResult ? { images: imageResult } : {}) } };
       ({ channel, ts } = res);
       if (res.detailTs?.length) detailTs = res.detailTs;
@@ -365,6 +386,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       ok: true, ts, channel, item_id: item.id, as: 'bot', to: 'owner',
       ...(detailTs?.length ? { detail_ts: detailTs } : {}),
       ...(imageResult ? { images: imageResult } : {}),
+      ...(containerBlocks?.length ? { container: true } : {}),
       still_open: { conversation: open.conversation.map((i) => i.id), batch: open.batch.map((i) => i.id) },
     } };
   }
@@ -390,7 +412,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   if (action === 'reply-item') {
     const [id, ...rest] = args;
     const textParts = [], imagePaths = [];
-    let asOwner = false, toOwner = false, summary = null, planFile = null;
+    let asOwner = false, toOwner = false, summary = null, planFile = null, containerFile = null;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--as-owner') asOwner = true;
       else if (rest[i] === '--to-owner') toOwner = true;
@@ -400,6 +422,9 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       } else if (rest[i] === '--plan-file') {
         if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         planFile = rest[++i];
+      } else if (rest[i] === '--container-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        containerFile = rest[++i];
       } else if (rest[i] !== '--image') textParts.push(rest[i]);
       else if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
       else imagePaths.push(rest[++i]);
@@ -407,9 +432,11 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     if ((asOwner && toOwner) || (summary !== null && !toOwner)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
     const planData = planFile ? readPlanFile(planFile) : null;
     if (planData?.error) return { code: 1, output: { ok: false, ...planData } };
+    const containerData = containerFile ? readContainerFile(containerFile) : null;
+    if (containerData?.error) return { code: 1, output: { ok: false, ...containerData } };
     return withItem(id, async (store, item) => {
       const body = stripSignature(textParts.join(' '), OWNER);
-      const scanText = [summary, body, planData?.textForSecretScan].filter(Boolean).join('\n');
+      const scanText = [summary, body, planData?.textForSecretScan, containerData?.textForSecretScan].filter(Boolean).join('\n');
       const rule = findSecret(scanText);
       const owner = ownerFor(store);
       // Slack 对一条 Markdown 正文的上限是 12,000 字符；普通回复不截断，交回给助理拆成几条；--to-owner 会自动按段沉进 thread。
@@ -426,7 +453,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
         return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule, item_id: item.id, handed_to_owner: true, notice } };
       }
       if (toOwner) {
-        const res = await replyToOwner(store, owner, item, body, read.images, { summary });
+        const res = await replyToOwner(store, owner, item, body, read.images, { summary, containerBlocks: containerData?.blocks || null });
         if (res.code === 0 && planData) await owner.setItemPlan(item, planData.plan);
         return res;
       }
@@ -435,6 +462,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       const { speaker } = who;
       const usingOwner = speaker === 'owner';
       if (planData && usingOwner) return { code: 1, output: { ok: false, error: 'PLAN_REQUIRES_BOT', item_id: item.id } };
+      if (containerData && usingOwner) return { code: 1, output: { ok: false, error: 'CONTAINER_REQUIRES_BOT', item_id: item.id } };
       const token = usingOwner ? TOKEN : BOT_TOKEN;
       let staged = [];
       if (read.images.length) {
@@ -450,8 +478,10 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
         const arr = [];
         if (body) arr.push({ type: 'markdown', text: body });
         if (planData) arr.push(planData.block);
+        if (containerData) arr.push(...containerData.blocks);
         return arr;
       };
+      const fallback = body || planData?.plan?.title || containerData?.title || '';
       if (staged.length) {
         const blocks = usingOwner ? signedPayload(item.channel, body, signature).blocks : botBlocks();
         let shared;
@@ -476,13 +506,13 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       if (!channel) {
         if (speaker === 'bot_dm') {
           // bot 私聊里交办的事由 bot 回复；发消息的就是助理，不加助理标识。
-          const res = await owner.replyInBotDm(item, body || planData.plan.title, { blocks: planData ? botBlocks() : null });
+          const res = await owner.replyInBotDm(item, fallback, { blocks: (planData || containerData) ? botBlocks() : null });
           if (!res.sent) return failed(res.reason);
           ({ channel, ts } = res);
         } else if (speaker === 'bot') {
           // 频道里由 bot 发；有 chat:write.public，公开频道不用先加入。
           const res = await botApi('chat.postMessage', {
-            channel: item.channel, text: body || planData.plan.title, blocks: botBlocks(), thread_ts: item.thread_ts, unfurl_links: false,
+            channel: item.channel, text: previewText(fallback), blocks: botBlocks(), thread_ts: item.thread_ts, unfurl_links: false,
           });
           if (!res.ok || !res.ts) return failed(botRefused(res.error) || 'SLACK_POST_FAILED');
           channel = res.channel || item.channel;
@@ -499,7 +529,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       store.recordReply(item.id, channel, ts, usingOwner ? 'owner' : 'bot');
       const open = store.stillOpen(item);
       return { code: 0, output: {
-        ok: true, ts, channel, item_id: item.id, as: usingOwner ? 'owner' : 'bot', ...(images ? { images } : {}), ...(planData ? { plan: true } : {}),
+        ok: true, ts, channel, item_id: item.id, as: usingOwner ? 'owner' : 'bot', ...(images ? { images } : {}), ...(planData ? { plan: true } : {}), ...(containerData ? { container: true } : {}),
         still_open: { conversation: open.conversation.map((i) => i.id), batch: open.batch.map((i) => i.id) },
       } };
     });
@@ -631,7 +661,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   // 不挂在事项上告诉 Owner 一件事（例行任务、改方法、运行出问题）：bot 私聊里新的一条。
   // 带 --summary 时主楼只发主题 + 一两行摘要，完整正文发进该消息的 thread（避免长篇报告刷屏）；不带时原样发主楼。
   if (action === 'tell-owner') {
-    let topic = null, summary = null;
+    let topic = null, summary = null, containerFile = null;
     const textParts = [];
     for (let i = 0; i < args.length; i++) {
       if (args[i] === '--topic') {
@@ -640,6 +670,9 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       } else if (args[i] === '--summary') {
         if (args[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         summary = args[++i];
+      } else if (args[i] === '--container-file') {
+        if (args[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        containerFile = args[++i];
       } else {
         textParts.push(args[i]);
       }
@@ -647,8 +680,11 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     const body = stripSignature(textParts.join(' '), OWNER);
     const cleanTopic = topic ? topic.replace(/\s+/g, ' ').trim() : '';
     const cleanSummary = summary ? summary.trim() : null;
-    if (!cleanTopic || !body) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
-    if (findSecret(`${cleanTopic}\n${cleanSummary || ''}\n${body}`)) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN' } };
+    if (!cleanTopic || (!body && !containerFile)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    const containerData = containerFile ? readContainerFile(containerFile) : null;
+    if (containerData?.error) return { code: 1, output: { ok: false, ...containerData } };
+    const secretRule = findSecret([cleanTopic, cleanSummary, body, containerData?.textForSecretScan].filter(Boolean).join('\n'));
+    if (secretRule) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule: secretRule } };
     if (cleanSummary && cleanSummary.length > 1000) return { code: 1, output: { ok: false, error: 'SUMMARY_TOO_LONG', limit: 1000 } };
     if (!cleanSummary && isLongForTopLevel(body)) {
       return { code: 1, output: { ok: false, error: 'SUMMARY_REQUIRED', limit: TOP_LEVEL_INLINE_LIMIT, max_lines: TOP_LEVEL_INLINE_MAX_LINES } };
@@ -664,12 +700,12 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       if (!owner.enabled()) return { code: 1, output: { ok: false, error: 'OWNER_CHANNEL_OFF' } };
       // 主题自带状态图标（如 🟢/🟡/🔴）时不重复叠加 📝。
       const titleLine = /^[\p{Extended_Pictographic}]/u.test(cleanTopic) ? `**${cleanTopic}**` : `**📝 ${cleanTopic}**`;
-      const res = cleanSummary
-        ? await owner.tell(`${titleLine}\n${cleanSummary}`, { detail: body })
-        : await owner.tell(`${titleLine}\n\n${body}`);
+      const headText = cleanSummary ? `${titleLine}\n${cleanSummary}` : (body ? `${titleLine}\n\n${body}` : titleLine);
+      const headBlocks = containerData ? [{ type: 'markdown', text: headText }, ...containerData.blocks] : null;
+      const res = await owner.tell(headText, { blocks: headBlocks, detail: cleanSummary && body ? body : null });
       if (!res.sent) return { code: 1, output: { ok: false, error: res.reason } };
       if (res.detailError) return { code: 1, output: { ok: false, error: res.detailError, ts: res.ts, ...(res.detailTs?.length ? { detail_ts: res.detailTs } : {}) } };
-      return { code: 0, output: { ok: true, ts: res.ts, ...(res.detailTs?.length ? { detail_ts: res.detailTs } : {}) } };
+      return { code: 0, output: { ok: true, ts: res.ts, ...(res.detailTs?.length ? { detail_ts: res.detailTs } : {}), ...(containerData ? { container: true } : {}) } };
     } finally {
       store.closeDb();
     }
@@ -763,30 +799,36 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   if (action === 'update') {
     const [channel, ts, ...rest] = args;
     const textParts = [];
-    let planFile = null;
+    let planFile = null, containerFile = null;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--plan-file') {
         if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         planFile = rest[++i];
+      } else if (rest[i] === '--container-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        containerFile = rest[++i];
       } else textParts.push(rest[i]);
     }
     const cleanBody = stripSignature(textParts.join(' '), OWNER);
-    if (!channel || !ts || (!cleanBody && !planFile)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    if (!channel || !ts || (!cleanBody && !planFile && !containerFile)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
     const planData = planFile ? readPlanFile(planFile) : null;
     if (planData?.error) return { code: 1, output: { ok: false, ...planData } };
-    const rule = findSecret([cleanBody, planData?.textForSecretScan].filter(Boolean).join('\n'));
+    const containerData = containerFile ? readContainerFile(containerFile) : null;
+    if (containerData?.error) return { code: 1, output: { ok: false, ...containerData } };
+    const rule = findSecret([cleanBody, planData?.textForSecretScan, containerData?.textForSecretScan].filter(Boolean).join('\n'));
     if (rule) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule } };
     if (cleanBody.length > MARKDOWN_LIMIT - 200) return { code: 1, output: { ok: false, error: 'BODY_TOO_LONG', limit: MARKDOWN_LIMIT - 200 } };
     if (!BOT_TOKEN) return { code: 1, output: { ok: false, error: 'BOT_UNAVAILABLE' } };
     const blocks = [];
     if (cleanBody) blocks.push({ type: 'markdown', text: cleanBody });
     if (planData) blocks.push(planData.block);
+    if (containerData) blocks.push(...containerData.blocks);
     // 只用 bot 身份调用 chat.update，Slack 侧保证只能改 bot 自己发出的消息，不回退到 Owner 的账号。
     const res = await botApi('chat.update', {
-      channel, ts, text: previewText(cleanBody || planData.plan.title), blocks,
+      channel, ts, text: previewText(cleanBody || planData?.plan?.title || containerData?.title || ''), blocks,
     });
     if (!res.ok) return { code: 1, output: { ok: false, error: botRefused(res.error) || 'SLACK_UPDATE_FAILED', as: 'bot' } };
-    return { code: 0, output: { ok: true, ts: res.ts || ts, channel: res.channel || channel, as: 'bot', ...(planData ? { plan: true } : {}) } };
+    return { code: 0, output: { ok: true, ts: res.ts || ts, channel: res.channel || channel, as: 'bot', ...(planData ? { plan: true } : {}), ...(containerData ? { container: true } : {}) } };
   }
 
   if (action === 'react' || action === 'unreact') {

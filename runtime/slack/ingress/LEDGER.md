@@ -159,14 +159,14 @@ node item-cli.mjs brief [--since <ISO>]
 ## 出口闸门（`slack-cli.mjs`）
 
 ```bash
-node slack-cli.mjs reply-item <id> <正文...> [--image <路径>]... [--plan-file <plan.json>] [--as-owner | --to-owner [--summary <一两行摘要>]]
+node slack-cli.mjs reply-item <id> [正文...] [--image <路径>]... [--plan-file <plan.json>] [--container-file <container.json>] [--as-owner | --to-owner [--summary <一两行摘要>]]
 node slack-cli.mjs plan-item <id> (--plan-file <plan.json> [--text "<一句话进展>"] | --clear)
 node slack-cli.mjs eyes-item <id>
 node slack-cli.mjs thread-item <id>
 node slack-cli.mjs notify-item <id> <要问 Owner 的话...>
-node slack-cli.mjs tell-owner --topic <主题> [--summary <一两行摘要>] <正文...>
+node slack-cli.mjs tell-owner --topic <主题> [--summary <一两行摘要>] [--container-file <container.json>] [正文...]
 node slack-cli.mjs reply|send <channel> <thread_ts|-> <正文...> [--as-owner]
-node slack-cli.mjs update <channel> <ts> [正文...] [--plan-file <plan.json>]
+node slack-cli.mjs update <channel> <ts> [正文...] [--plan-file <plan.json>] [--container-file <container.json>]
 node slack-cli.mjs react|unreact <channel> <timestamp> <name>
 ```
 
@@ -177,6 +177,7 @@ node slack-cli.mjs react|unreact <channel> <timestamp> <name>
   - 频道 Bot 发信、Bot DM 与 `owner.unsignedDmChannels` 例外私聊不加此签名。
 - **内容防泄漏**：发送前使用与 `tools/secret_scan.py` 一致的密钥正则（含 Slack app token）扫描正文；命中则阻断发送（退出码 `2`，错误码 `SECRET_PATTERN`），`reply-item` 同时将该事项降为 `manual` 通知 Owner。
 - **原生 Slack `plan` 进度块**：`reply-item --plan-file`（仅 bot 身份）、`update --plan-file` 与 `plan-item` 支持嵌入并原地刷新 Slack 原生 `plan` Block Kit 块（`type: "plan"`，`tasks[].status` 支持 `pending`/`in_progress`/`complete`/`error`，可带 `sources` URL 胶囊与 `output`）；每次更新自动生成新的 `block_id` 避免客户端缓存不重绘，同时全部文案照常经过 `findSecret` 出站扫描。`plan-item` 会把进度条持久挂在该事项的 Bot 私聊主楼状态卡内（或 bot 私聊交办 thread 的固定进度消息上，上方附一行 Markdown 进展说明：传 `--text` 用自定义文案，未传按步骤状态自动生成）并随后续状态刷新保留，直到 `--clear`。
+- **原生 Slack `container` 可折叠容器块**：`reply-item --container-file`（仅 bot 身份或 `--to-owner`）、`update --container-file` 与 `tell-owner --container-file` 支持嵌入 1–5 个 Slack 原生 `container` 块（`type: "container"`，默认 `is_collapsible: true`、`default_collapsed: true`，可与正文和 `--plan-file` 自由组合）；JSON 支持 `title`（≤ 150 字）、可选 `subtitle`、`text` / `items` 简写（自动转为 `rich_text` 并解析行内 `**bold**` / `` `code` `` / `[label](url)`）或原生 `child_blocks`（1–10 块，拒绝 Slack 不支持的 `markdown` 等子块类型）。每次构造生成新的 `block_id`，且完整块 JSON 经过 `findSecret` 出站扫描。是否使用及折叠什么内容完全由 AI 自行决定。
 - **图片校验**：`--image` 最多 10 张、单张 ≤ 20 MB，按文件头魔数校验 PNG/JPEG/GIF/WebP（不信扩展名），图文通过 `files.completeUploadExternal` 合为同一条消息发出。
 - **超长分段与原地更新**：`send` / `reply` 超过 11,800 字符按段落自动续发至同一 thread；`update` 仅允许编辑 Bot 自身消息，并自动截断顶层 fallback preview 以避开 Slack `msg_too_long`。
 - **私发给主人**：`reply-item --to-owner` 将结果发至 Bot DM 而不回原 thread，支持 `--summary <一两行摘要>`。`reply-item --to-owner` 与 `tell-owner` 在正文偏长（> 300 字或 > 5 行）时强制要求传入 `--summary`（否则拒发并返回 `SUMMARY_REQUIRED`），主楼只发极简标题与摘要，完整正文（及图片）按段下沉进该主楼的 thread，避免 Bot 私聊刷屏。

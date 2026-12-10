@@ -247,6 +247,162 @@ export function buildPlanBlock(input, { blockId = null } = {}) {
   };
 }
 
+const CONTAINER_MAX_BLOCKS = 5;
+const CONTAINER_MAX_CHILDREN = 10;
+const CONTAINER_TITLE_MAX = 150;
+// Slack container 的 child_blocks 不支持 markdown / plan / container 等块类型。
+const CONTAINER_ALLOWED_CHILDREN = new Set([
+  'actions', 'context', 'divider', 'file', 'header', 'image', 'input', 'rich_text', 'section', 'table', 'video',
+]);
+
+// 把常见行内 Markdown（[label](url)、`code`、**bold**）转成 Slack rich_text_section elements。
+function parseInlineRichText(str) {
+  const input = String(str ?? '');
+  const elements = [];
+  const tokenRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+  let last = 0;
+  for (const m of input.matchAll(tokenRe)) {
+    if (m.index > last) elements.push({ type: 'text', text: input.slice(last, m.index) });
+    if (m[1] !== undefined && m[2] !== undefined) {
+      elements.push({ type: 'link', url: m[2], text: m[1] });
+    } else if (m[3] !== undefined) {
+      elements.push({ type: 'text', text: m[3], style: { code: true } });
+    } else if (m[4] !== undefined) {
+      elements.push({ type: 'text', text: m[4], style: { bold: true } });
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < input.length) elements.push({ type: 'text', text: input.slice(last) });
+  return elements.length ? elements : [{ type: 'text', text: input }];
+}
+
+function buildTextRichSection(text) {
+  const lines = String(text).split('\n');
+  const elements = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0) elements.push({ type: 'text', text: '\n' });
+    if (lines[i]) elements.push(...parseInlineRichText(lines[i]));
+  }
+  return { type: 'rich_text_section', elements: elements.length ? elements : [{ type: 'text', text: String(text) }] };
+}
+
+// 构造 Slack 原生 Block Kit `container` 可折叠容器块（支持单个对象或 1..5 个对象的数组）。
+// 每次构造生成新的 block_id 避免客户端缓存不重绘；同时汇总全部文本（含完整 JSON）供出站密钥扫描。
+export function buildContainerBlocks(input, { blockIdPrefix = null } = {}) {
+  const list = Array.isArray(input) ? input : [input];
+  if (list.length === 0 || list.length > CONTAINER_MAX_BLOCKS) {
+    return { error: 'INVALID_CONTAINER', detail: `container input must be an object or array of 1..${CONTAINER_MAX_BLOCKS} objects` };
+  }
+  const blocks = [];
+  const scanParts = [];
+  const prefix = blockIdPrefix || `cnt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+  for (let i = 0; i < list.length; i++) {
+    const raw = list[i];
+    const tag = Array.isArray(input) ? `containers[${i}]` : 'container';
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { error: 'INVALID_CONTAINER', detail: `${tag} must be a JSON object` };
+    }
+    const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+    if (!title || title.length > CONTAINER_TITLE_MAX) {
+      return { error: 'INVALID_CONTAINER', detail: `${tag}.title must be a non-empty string (<= ${CONTAINER_TITLE_MAX} chars)` };
+    }
+    let subtitle = null;
+    if (raw.subtitle !== undefined && raw.subtitle !== null) {
+      if (typeof raw.subtitle !== 'string') {
+        return { error: 'INVALID_CONTAINER', detail: `${tag}.subtitle must be a string` };
+      }
+      const trimmed = raw.subtitle.trim();
+      if (trimmed.length > CONTAINER_TITLE_MAX) {
+        return { error: 'INVALID_CONTAINER', detail: `${tag}.subtitle must be <= ${CONTAINER_TITLE_MAX} chars` };
+      }
+      if (trimmed) subtitle = trimmed;
+    }
+
+    const rawCollapsible = raw.is_collapsible !== undefined ? raw.is_collapsible : raw.collapsible;
+    if (rawCollapsible !== undefined && typeof rawCollapsible !== 'boolean') {
+      return { error: 'INVALID_CONTAINER', detail: `${tag}.is_collapsible must be a boolean` };
+    }
+    const isCollapsible = rawCollapsible !== undefined ? rawCollapsible : true;
+
+    const rawCollapsed = raw.default_collapsed !== undefined ? raw.default_collapsed : raw.collapsed;
+    if (rawCollapsed !== undefined && typeof rawCollapsed !== 'boolean') {
+      return { error: 'INVALID_CONTAINER', detail: `${tag}.default_collapsed must be a boolean` };
+    }
+    const defaultCollapsed = rawCollapsed !== undefined ? rawCollapsed : isCollapsible;
+
+    const richElements = [];
+    if (raw.text !== undefined && raw.text !== null) {
+      if (typeof raw.text !== 'string' || !raw.text.trim()) {
+        return { error: 'INVALID_CONTAINER', detail: `${tag}.text must be a non-empty string` };
+      }
+      richElements.push(buildTextRichSection(raw.text.trim()));
+      scanParts.push(raw.text.trim());
+    }
+    if (raw.items !== undefined && raw.items !== null) {
+      if (!Array.isArray(raw.items) || raw.items.length === 0) {
+        return { error: 'INVALID_CONTAINER', detail: `${tag}.items must be a non-empty array of strings` };
+      }
+      const listItems = [];
+      for (let j = 0; j < raw.items.length; j++) {
+        const entry = typeof raw.items[j] === 'string' ? raw.items[j].trim() : '';
+        if (!entry) return { error: 'INVALID_CONTAINER', detail: `${tag}.items[${j}] must be a non-empty string` };
+        listItems.push({ type: 'rich_text_section', elements: parseInlineRichText(entry) });
+        scanParts.push(entry);
+      }
+      richElements.push({ type: 'rich_text_list', style: 'bullet', indent: 0, elements: listItems });
+    }
+
+    const childBlocks = [];
+    if (richElements.length) childBlocks.push({ type: 'rich_text', elements: richElements });
+
+    if (raw.child_blocks !== undefined && raw.child_blocks !== null) {
+      if (!Array.isArray(raw.child_blocks)) {
+        return { error: 'INVALID_CONTAINER', detail: `${tag}.child_blocks must be an array` };
+      }
+      for (let j = 0; j < raw.child_blocks.length; j++) {
+        const child = raw.child_blocks[j];
+        if (!child || typeof child !== 'object' || Array.isArray(child) || typeof child.type !== 'string') {
+          return { error: 'INVALID_CONTAINER', detail: `${tag}.child_blocks[${j}] must be a Block Kit object with a type` };
+        }
+        if (!CONTAINER_ALLOWED_CHILDREN.has(child.type)) {
+          return {
+            error: 'INVALID_CONTAINER',
+            detail: `${tag}.child_blocks[${j}].type '${child.type}' is not supported inside Slack container blocks (use rich_text or section)`,
+          };
+        }
+        childBlocks.push(child);
+      }
+    }
+
+    if (childBlocks.length === 0) {
+      return { error: 'INVALID_CONTAINER', detail: `${tag} requires at least one of text, items, or child_blocks` };
+    }
+    if (childBlocks.length > CONTAINER_MAX_CHILDREN) {
+      return { error: 'INVALID_CONTAINER', detail: `${tag}.child_blocks must have at most ${CONTAINER_MAX_CHILDREN} blocks` };
+    }
+
+    scanParts.push(title);
+    if (subtitle) scanParts.push(subtitle);
+    const block = {
+      type: 'container',
+      block_id: list.length === 1 ? prefix : `${prefix}_${i}`,
+      title: { type: 'plain_text', text: title, emoji: true },
+      ...(subtitle ? { subtitle: { type: 'plain_text', text: subtitle, emoji: true } } : {}),
+      is_collapsible: isCollapsible,
+      ...(isCollapsible ? { default_collapsed: defaultCollapsed } : {}),
+      child_blocks: childBlocks,
+    };
+    blocks.push(block);
+  }
+
+  return {
+    blocks,
+    title: blocks[0].title.text,
+    textForSecretScan: `${scanParts.join('\n')}\n${JSON.stringify(blocks)}`,
+  };
+}
+
 export function guardActionBlocks(requestId, text) {
   return [
     { type: 'markdown', text: fitMarkdown(text) },
@@ -327,7 +483,7 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
 
   async function post(text, { threadTs = null, itemId = null, kind = null, blocks = null, mentionOwner = false } = {}) {
     if (!enabled()) return { sent: false, reason: 'off' };
-    if (findSecret(text)) return { sent: false, reason: 'SECRET_PATTERN' };
+    if (findSecret(text) || (blocks && findSecret(JSON.stringify(blocks)))) return { sent: false, reason: 'SECRET_PATTERN' };
     let ch, res;
     try {
       ch = await channel();
@@ -357,7 +513,7 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
 
   async function updateMessage(ch, ts, text, { blocks = null } = {}) {
     if (!enabled()) return { updated: false, reason: 'off' };
-    if (findSecret(text)) return { updated: false, reason: 'SECRET_PATTERN' };
+    if (findSecret(text) || (blocks && findSecret(JSON.stringify(blocks)))) return { updated: false, reason: 'SECRET_PATTERN' };
     let res;
     try {
       const payload = blocks
@@ -486,19 +642,24 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
     if (summary) lines.push(safeText(summary));
     return lines.join('\n');
   }
-  async function postPrivateHead(item, summary) {
-    return post(await privateHeadText(item, summary), { itemId: item.id, kind: 'private' });
+  async function postPrivateHead(item, summary, { extraBlocks = null } = {}) {
+    const headText = await privateHeadText(item, summary);
+    const blocks = extraBlocks?.length ? [{ type: 'markdown', text: fitMarkdown(headText) }, ...extraBlocks] : null;
+    return post(headText, { itemId: item.id, kind: 'private', blocks });
   }
-  async function sendPrivately(item, body, { summary = null } = {}) {
+  async function sendPrivately(item, body, { summary = null, extraBlocks = null } = {}) {
     const cleanSummary = summary ? String(summary).trim() : null;
     if (cleanSummary && findSecret(cleanSummary)) return { sent: false, reason: 'SECRET_PATTERN' };
     if (findSecret(body)) return { sent: false, reason: 'SECRET_PATTERN' };
+    if (extraBlocks?.length && findSecret(JSON.stringify(extraBlocks))) return { sent: false, reason: 'SECRET_PATTERN' };
     if (!cleanSummary && isLongForTopLevel(body)) return { sent: false, reason: 'SUMMARY_REQUIRED' };
     if (!cleanSummary) {
-      return post(await privateText(item, body), { itemId: item.id, kind: 'private' });
+      const text = await privateText(item, body);
+      const blocks = extraBlocks?.length ? [{ type: 'markdown', text: fitMarkdown(text) }, ...extraBlocks] : null;
+      return post(text, { itemId: item.id, kind: 'private', blocks });
     }
-    const headRes = await postPrivateHead(item, cleanSummary);
-    if (!headRes.sent) return headRes;
+    const headRes = await postPrivateHead(item, cleanSummary, { extraBlocks });
+    if (!headRes.sent || !body) return headRes;
     const detailTs = [];
     for (const chunk of splitMarkdown(body)) {
       const part = await post(chunk, { threadTs: headRes.ts, itemId: item.id, kind: 'private_detail' });

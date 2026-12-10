@@ -41,10 +41,10 @@ $NODE $ASSISTANT_HOME/item-cli.mjs resolve <编号> --evidence "<核实到的结
 $NODE $ASSISTANT_HOME/item-cli.mjs stop <编号> [--note "<停在哪>"]
 # Slack
 $NODE $ASSISTANT_HOME/slack-cli.mjs thread-item <编号>
-$NODE $ASSISTANT_HOME/slack-cli.mjs reply-item <编号> "<回复正文>" [--image <图片路径>]... [--plan-file <plan.json>] [--as-owner | --to-owner [--summary "<一两行摘要>"]]
+$NODE $ASSISTANT_HOME/slack-cli.mjs reply-item <编号> "<回复正文>" [--image <图片路径>]... [--plan-file <plan.json>] [--container-file <container.json>] [--as-owner | --to-owner [--summary "<一两行摘要>"]]
 $NODE $ASSISTANT_HOME/slack-cli.mjs plan-item <编号> (--plan-file <plan.json> [--text "<一句话进展>"] | --clear)
 $NODE $ASSISTANT_HOME/slack-cli.mjs notify-item <编号> "<要问 {{owner}} 的话>"
-$NODE $ASSISTANT_HOME/slack-cli.mjs tell-owner --topic "<主题>" [--summary "<一两行摘要>"] "<正文>"   # 不挂事项告诉 {{owner}}，长内容带 --summary 把正文沉进 thread
+$NODE $ASSISTANT_HOME/slack-cli.mjs tell-owner --topic "<主题>" [--summary "<一两行摘要>"] [--container-file <container.json>] "<正文>"   # 不挂事项告诉 {{owner}}，长内容带 --summary 把正文沉进 thread
 # 改自己的规则（见"改助理自己的规则"）
 $NODE $ASSISTANT_HOME/guard-cli.mjs targets
 $NODE $ASSISTANT_HOME/guard-cli.mjs sync <名字> --checkout <规则仓库检出目录> --reason "<为什么改>"
@@ -177,6 +177,7 @@ bot 私聊是 Slack 里助理 bot 和 {{owner}} 的私聊。事项的 `entry` �
 - 子任务全部结束后 Multica 会叫醒你：看每个子任务的结果（`multica issue get <子任务>` 和它的评论），核对，再回复、结掉。结果不够就再开一个或自己补上。
 - 不用 `dispatch`：子任务的编号不记进账本，账本里这件事一直归本任务。
 - **多步进度条（原生 Slack `plan` 块，可选）**：拆了 2 个以上子任务或有多阶段里程碑的长活，可以用 `slack-cli.mjs plan-item <编号> --plan-file <plan.json> [--text "<一句话进展>"]` 在 Bot 私聊主楼卡（或私聊交办 thread，上方自动带一句话进展说明）里原地展示和刷新可折叠步骤进度条（含 `status: pending|in_progress|complete|error` 与可点 `sources` 链接胶囊），不额外刷 thread；用 bot 身份在频道回复里程碑时，也可给 `reply-item` / `update` 带 `--plan-file <plan.json>` 嵌入进度条。简短单步活不用挂。
+- **可折叠容器（原生 Slack `container` 块，可选）**：`reply-item`、`update`、`tell-owner` 支持通过 `--container-file <container.json>` 嵌入 1–5 个 Slack 原生可折叠容器块（支持 `title`、`subtitle`、`is_collapsible` / `default_collapsed`、`text` / `items` 简写或原生 `child_blocks`，其中 `child_blocks` 不支持 `markdown` 块，请用 `rich_text` / `section`；仅 bot 身份可用，可与正文、`--plan-file` 自由组合）。是否使用、何时使用、如何组织折叠内容由你按当次回复的可读性自行判断。
 
 ## 找 {{owner}}
 
