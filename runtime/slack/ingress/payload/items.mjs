@@ -358,6 +358,11 @@ export function openItems(file, { now = () => Date.now() } = {}) {
       return true;
     },
 
+    // 核实为未授权 bot 的 @消息时，撤回刚入账且尚未唤醒的记录，不污染账本与简报。
+    drop(id) {
+      return run("DELETE FROM items WHERE id = ? AND status = 'new' AND woken_at IS NULL", Number(id)).changes > 0;
+    },
+
     queueForBatch(id) {
       run("UPDATE items SET lane = 'batch' WHERE id = ?", Number(id));
     },
@@ -620,11 +625,27 @@ export function openItems(file, { now = () => Date.now() } = {}) {
       return row ? get(row.item_id) : null;
     },
 
-    // 一件事的第一条通知本身（在 bot 私聊里自成一个 thread 的那条）。事情的状态变了，就改写它（Owner 2026-11-17）。
+    // 一件事的主楼状态卡（在 bot 私聊里自成一个 thread 的那条）。事情的状态变了，就改写它（Owner 2026-11-17）。
+    // 若这件事复用了同一对话已有的主楼卡，则顺着它的 noticeThread 找到那张共享主楼。
     // bot 私聊里交办的事，通知都回在 Owner 那条消息的 thread 里，没有这样的一条。
     headNotice(itemId) {
       // 私发给 Owner 的结果（kind 为 private）是交付的内容，不是状态通知，不改写。
-      return one("SELECT channel, ts, kind FROM notices WHERE item_id = ? AND ts = thread_ts AND (kind IS NULL OR kind != 'private') ORDER BY sent_at LIMIT 1", Number(itemId));
+      const own = one("SELECT channel, ts, kind FROM notices WHERE item_id = ? AND ts = thread_ts AND (kind IS NULL OR kind != 'private') ORDER BY sent_at LIMIT 1", Number(itemId));
+      if (own) return own;
+      const thread = this.noticeThread(itemId);
+      if (!thread) return null;
+      return one("SELECT channel, ts, kind FROM notices WHERE channel = ? AND ts = ? AND ts = thread_ts AND (kind IS NULL OR kind != 'private') ORDER BY sent_at LIMIT 1", thread.channel, thread.thread_ts);
+    },
+
+    // 同一对话下已经发出的主楼状态卡（不含 private 交付消息）：同 thread 后续事项复用这张主楼卡，不再反复弹新卡。
+    conversationHeadNotice(conversation) {
+      return one(
+        `SELECT n.channel, n.ts, n.thread_ts, n.item_id, n.kind
+         FROM notices n
+         JOIN items i ON i.id = n.item_id
+         WHERE i.conversation = ? AND n.ts = n.thread_ts AND (n.kind IS NULL OR n.kind != 'private')
+         ORDER BY n.sent_at ASC LIMIT 1`,
+        conversation);
     },
 
     // 一件事的第一条通知所在的 thread；之后关于这件事的通知都发在这里。

@@ -130,7 +130,7 @@ function isAssistantMessage(ev) {
 
 // 同步判断一条事件是不是待处理消息。只用事件自带的字段和本机的配置、账本，保证能在向 Slack 确认之前入账。
 // botChannel 是 bot 私聊的频道，bot 通道没开时为 null。
-function classifyPending(ev, { entries, workHours, mentionGroups = [], ownerOnlyChannels = [] }, botChannel = null) {
+function classifyPending(ev, { entries, workHours, mentionGroups = [], ownerOnlyChannels = [], trustedBots = [] }, botChannel = null) {
   if (ev.type === 'reaction_added') {
     const item = ev.item || {};
     if (!entries.includes('eyes') || ev.reaction !== 'eyes' || ev.user !== OWNER_USER_ID) return null;
@@ -173,6 +173,12 @@ function classifyPending(ev, { entries, workHours, mentionGroups = [], ownerOnly
   else if (groupMention && entries.includes('mention')) entry = 'group';
   // 私聊只在非工作时间入账：工作时间 Owner 自己看私聊，要助理接手就加 :eyes:。
   else if (dm && entries.includes('dm') && !isWorkTime(now(), workHours) && ev.user && ev.user !== 'USLACKBOT' && !ev.bot_id) entry = 'dm';
+  // 纯 bot 发出的 @Owner / @用户组 默认不自动触发，避免和原频道通知双重提醒；只有在 trustedBots 白名单里的才放行。
+  // Owner 真要交给助理时可以自己加 :eyes: 或 @Assistant。带员工 user 的应用代发（非 bot_message）在 processPending 按 users.info 再判。
+  if ((entry === 'mention' || entry === 'group') && (ev.subtype === 'bot_message' || (Boolean(ev.bot_id) && !ev.user))) {
+    const trustedBot = [ev.user, ev.bot_id].some((id) => id && trustedBots.includes(id));
+    if (!trustedBot) entry = null;
+  }
   if (!entry) return null;
   const threadTs = ev.thread_ts || ev.ts;
   return {
@@ -821,13 +827,19 @@ async function processPending(state, payload, receipt) {
     return;
   }
 
-  // 可触发名单里的 bot 按成员处理；只改认作 bot 的，Owner 自己的账号经应用发出的仍不给 owner。
+  // 可触发名单里的 bot 按成员处理；未在名单里的 bot 发出的 @Owner / @用户组 直接撤回入账、不唤醒助理，避免和原频道双重提醒。
+  // 只改认作 bot 的，Owner 自己的账号经应用发出的仍不给 owner；Owner 主动加 :eyes: 或 @自己 不受此限。
   const trustedBots = readLedgerConfig(CONFIG_FILE).trustedBots;
   const rawKind = await requesterKind(pending.requester, pending.botId);
   const trusted = pending.requester !== OWNER_USER_ID && [pending.requester, pending.botId].some((id) => id && trustedBots.includes(id));
-  const kind = rawKind === 'bot' && trusted ? 'member' : rawKind;
   const store = ledgerStore();
   const id = recorded.item.id;
+  if (rawKind === 'bot' && !trusted && (pending.entry === 'mention' || pending.entry === 'group')) {
+    try { store.drop(id); } catch { ledgerError('LEDGER_WRITE_FAILED'); }
+    trace('filtered', receipt, { reason: 'untrusted_bot_mention' });
+    return;
+  }
+  const kind = rawKind === 'bot' && trusted ? 'member' : rawKind;
   let claimed = false;
   try {
     store.enrich(id, { threadTs, conversation, requesterKind: kind, requesterTitle: requesterTitles.get(pending.requester) });

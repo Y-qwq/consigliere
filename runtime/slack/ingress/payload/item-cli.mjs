@@ -83,7 +83,11 @@ export function runItemCli(argv, { baseDir = BASE_DIR, now = () => Date.now() } 
         return changed(item);
       }
       case 'outcome': {
-        const remindAt = flags['remind-at'] ? timeFlag(flags['remind-at'], 'REMIND_AT') : defaultRemindAt();
+        // semi 等主人确认才执行，默认排工作时间提醒；manual 多在外部（GitHub/原频道）直接办完，默认不排延迟提醒，只进每日简报。
+        // 显式传 --remind-at 时按指定时间排提醒。
+        const remindAt = flags['remind-at']
+          ? timeFlag(flags['remind-at'], 'REMIND_AT')
+          : (extra === 'semi' ? defaultRemindAt() : null);
         // Owner 本人已经说了可以做（例如他 @自己 交办时点名的外部变更）：记结局的同时记下他的原话，不再去问他。
         const confirmed = text(flags.confirmed);
         if (flags.confirmed !== undefined && (!confirmed || !['semi', 'manual'].includes(extra))) throw fail('CONFIRMED_INVALID');

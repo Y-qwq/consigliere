@@ -277,10 +277,7 @@ test("with the bot channel on, Owner hears in the bot's DM when an item waits on
   assert.equal(closed.notice, 'sent');
   assert.equal(posts(f)[2].body.thread_ts, '801.1', 'the first notice about the item was posted as 801.1');
   assert.equal(bodyMarkdown(posts(f)[2].body), '**✅ 办完了**\n\n**结果**：merged');
-  assert.equal(posts(f)[2].body.blocks[0].type, 'markdown');
-  assert.equal(posts(f)[2].body.blocks[1].type, 'section');
-  assert.equal(posts(f)[2].body.blocks[1].text.type, 'mrkdwn');
-  assert.match(posts(f)[2].body.blocks[1].text.text, /^<@U[A-Z0-9]+>$/, 'thread follow-up mentions owner at the end so preview keeps the status line first');
+  assert.equal(posts(f)[2].body.blocks, undefined, 'done follow-up stays quiet without forcing an @owner mention block');
   // 手动：交给他处理（主楼带按钮 + thread 详情）。自动办完：告诉他。知会、他已经确认过的半自动：不发。
   assert.equal((await record('outcome', String(add('520.1').id), 'manual', '--summary', 'needs your call')).notice, 'sent');
   const manualHead = posts(f)[3];
@@ -302,6 +299,45 @@ test("with the bot channel on, Owner hears in the bot's DM when an item waits on
   // 记下了每条通知说的是哪件事。
   assert.equal(f.withStore((store) => store.noticeItem('DFAKEBOT01', '801.1').id), f.item.id);
   assert.equal(f.withStore((store) => store.getMeta('owner_bot_channel')), 'DFAKEBOT01');
+});
+
+test('items in the same conversation reuse the existing head card and quiet note follow-ups do not force @owner mentions', async (t) => {
+  const f = fixture(t, { slack: botSlack(), bot: true });
+  const record = (...argv) => runItemCommand(argv, { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now });
+  // 第一件事建主楼卡（801.1）+ 首条 thread detail（802.1）。
+  const first = await record('outcome', String(f.item.id), 'manual', '--topic', 'synthetic thread', '--summary', 'first manual ask');
+  assert.equal(first.notice, 'sent');
+  const topPostsBefore = posts(f).filter((p) => !p.body.thread_ts);
+  assert.equal(topPostsBefore.length, 1);
+
+  // 追加 note 不强 @ 主人。
+  const noteOut = await f.cli('notify-item', String(f.item.id), '--kind', 'note', '--text', 'quiet progress update');
+  assert.equal(noteOut.code, 0);
+  const notePost = posts(f).at(-1);
+  assert.equal(notePost.body.thread_ts, '801.1');
+  assert.equal(notePost.body.blocks, undefined, 'note follow-up does not attach an @owner section block');
+
+  // 同一个 conversation 来第二件事：复用 801.1 主楼卡原地 update，不新发第二张顶层卡。
+  const secondItem = f.withStore((store) => {
+    const { item } = store.record({ channel: 'CFAKECHAN1', messageTs: '500.9', threadTs: '500.0', conversation: 'CFAKECHAN1:500.0', requester: 'UFAKEASKER', entry: 'mention' });
+    return store.enrich(item.id, { requesterKind: 'member' });
+  });
+  const second = await record('outcome', String(secondItem.id), 'semi', '--topic', 'synthetic second step', '--summary', 'second approval ask');
+  assert.equal(second.notice, 'sent');
+  const topPostsAfter = posts(f).filter((p) => !p.body.thread_ts);
+  assert.equal(topPostsAfter.length, 1, 'same conversation must not post a second top-level card');
+  const threadReply = posts(f).at(-1);
+  assert.equal(threadReply.body.thread_ts, '801.1', 'second item details join the shared head thread');
+  assert.equal(threadReply.body.blocks?.[1]?.type, 'section', 'approval follow-up keeps @owner mention');
+  const headUpdates = f.calls.filter((c) => c.method === 'chat.update' && c.body.ts === '801.1');
+  assert.ok(headUpdates.some((u) => bodyMarkdown(u.body).includes('等你确认｜synthetic second step')), 'shared head card is refreshed to second item state');
+
+  // 第二件事状态变化（resolve）时，仍能顺着共享主楼刷新 801.1。
+  const updatesBeforeResolve = f.calls.filter((c) => c.method === 'chat.update' && c.body.ts === '801.1').length;
+  await record('resolve', String(secondItem.id), '--evidence', 'done externally');
+  const updatesAfterResolve = f.calls.filter((c) => c.method === 'chat.update' && c.body.ts === '801.1');
+  assert.equal(updatesAfterResolve.length, updatesBeforeResolve + 1);
+  assert.match(bodyMarkdown(updatesAfterResolve.at(-1).body), /已办完/);
 });
 
 test('a summary that looks like it carries a credential is not passed on to Owner', async (t) => {

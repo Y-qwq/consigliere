@@ -291,12 +291,17 @@ test('every item command reports what is still open in the same conversation and
   assert.match(result.item.arrived_at, /^2026-11-16T10:00:00\+08:00$/);
 });
 
-test('semi-auto waits for approval; manual gets a default reminder two working hours later', (t) => {
+test('semi-auto gets a default reminder two working hours later; manual has no default reminder unless explicitly given', (t) => {
   const f = fixture(t);
   const semi = f.add('30.1');
   const manual = f.add('31.1');
-  assert.equal(f.cli('outcome', String(semi.id), 'semi', '--summary', 'synthetic plan').item.status, 'awaiting_approval');
-  assert.equal(f.cli('outcome', String(manual.id), 'manual').item.remind_at, '2026-11-16T12:00:00+08:00');
+  const manualExplicit = f.add('31.2');
+  const semiRes = f.cli('outcome', String(semi.id), 'semi', '--summary', 'synthetic plan');
+  assert.equal(semiRes.item.status, 'awaiting_approval');
+  assert.equal(semiRes.item.remind_at, '2026-11-16T12:00:00+08:00');
+  assert.equal(f.cli('outcome', String(manual.id), 'manual').item.remind_at, null);
+  assert.equal(f.cli('outcome', String(manualExplicit.id), 'manual', '--remind-at', '2026-11-16T15:00:00+08:00').item.remind_at, '2026-11-16T15:00:00+08:00');
+  f.cli('stop', String(manualExplicit.id), '--note', 'cleanup');
   assert.deepEqual(f.cli('list', '--status', 'awaiting_approval').items.map((i) => i.id), [semi.id]);
   // 还没有结局的事谈不上确认；缺 --note 也会被拦下。
   const undecided = f.add('32.1');

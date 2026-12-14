@@ -278,12 +278,15 @@ test('the same message delivered again, even after a restart, is not processed t
   assert.equal(f.wakes.length, 1);
 });
 
-test('requesters are tagged as member, external, bot or unknown', async (t) => {
+test('requesters are tagged as member, external, bot (via eyes) or unknown; untrusted bot mentions are filtered out', async (t) => {
   // 共享频道里的外部用户：is_stranger 为假，只有所属 workspace 不同。
-  const f = fixture(t, {}, { users: { UFAKEAPP: { is_bot: true }, UFAKEGUEST: { is_restricted: true }, UFAKECONNECT: { team_id: 'TFAKEOTHER', is_stranger: false }, UFAKEGONE: null } });
+  const f = fixture(t, { entries: ['mention', 'eyes'] }, { users: { UFAKEAPP: { is_bot: true }, UFAKEGUEST: { is_restricted: true }, UFAKECONNECT: { team_id: 'TFAKEOTHER', is_stranger: false }, UFAKEGONE: null } });
   await f.deliver(f.bridge, mention('210.1', { user: 'UFAKEGUEST' }));
   await f.deliver(f.bridge, mention('211.1', { user: 'UFAKECONNECT' }));
+  // 未在 trustedBots 里的 bot @Owner 默认不触发；主人主动点 :eyes: 仍会入账并记为 bot。
   await f.deliver(f.bridge, mention('212.1', { user: 'UFAKEAPP', bot_id: 'BFAKE', subtype: 'bot_message' }));
+  await f.deliver(f.bridge, mention('212.2', { user: 'UFAKEAPP', bot_id: 'BFAKE' }));
+  await f.deliver(f.bridge, { type: 'reaction_added', reaction: 'eyes', user: OWNER, item_user: 'UFAKEAPP', item: { type: 'message', channel: 'CFAKECHAN1', ts: '212.3' }, event_ts: '212.4' });
   await f.deliver(f.bridge, mention('213.1', { user: 'UFAKEGONE' }));
   await f.deliver(f.bridge, mention('214.1'));
   assert.deepEqual(f.wakes.map((w) => w.items[0].requester_kind), ['external', 'external', 'bot', 'unknown', 'member']);
@@ -300,21 +303,25 @@ test('the requester\'s Slack job title goes into the ledger and the task, so the
   assert.ok(/请求方 \S+（member）/.test(plain), 'no title, no extra text');
 });
 
-test('an app posting with a member\'s own user token counts as that member; a pure bot, a bot without a user and Owner\'s account through an app stay bot', async (t) => {
+test('an app posting with a member\'s own user token counts as that member; untrusted pure bots and bots without a user are filtered out on mention', async (t) => {
   const f = fixture(t, {}, { users: { UFAKEBOTUSER: { is_bot: true }, UFAKECONNECT: { team_id: 'TFAKEOTHER' } } });
   await f.deliver(f.bridge, mention('216.1', { user: 'UFAKEMEMBER', bot_id: 'BFAKE' }));
   await f.deliver(f.bridge, mention('216.2', { user: 'UFAKEBOTUSER', bot_id: 'BFAKE', subtype: 'bot_message' }));
   await f.deliver(f.bridge, mention('216.3', { user: undefined, bot_id: 'BFAKE', subtype: 'bot_message' }));
+  await f.deliver(f.bridge, mention('216.5', { user: 'UFAKEBOTUSER', bot_id: 'BFAKE' }));
   await f.deliver(f.bridge, mention('216.4', { user: 'UFAKECONNECT', bot_id: 'BFAKE' }));
-  assert.deepEqual(f.rows().map((r) => r.requester_kind), ['member', 'bot', 'bot', 'external']);
+  assert.deepEqual(f.rows().map((r) => [r.message_ts, r.requester_kind]), [['216.1', 'member'], ['216.4', 'external']]);
+  assert.equal(f.wakes.length, 2);
 });
 
-test('a bot on the trusted list counts as a member; other bots and Owner\'s account through an app stay bot', async (t) => {
+test('a bot on the trusted list counts as a member; other bots are filtered out on mention', async (t) => {
   const f = fixture(t, { entries: ['mention'], trustedBots: ['UFAKETRUSTED', 'BFAKETRUSTED'] }, { users: { UFAKETRUSTED: { is_bot: true }, UFAKEBOTUSER: { is_bot: true } } });
   await f.deliver(f.bridge, mention('217.1', { user: 'UFAKETRUSTED', bot_id: 'BFAKEOTHER', subtype: 'bot_message' }));
   await f.deliver(f.bridge, mention('217.2', { user: undefined, bot_id: 'BFAKETRUSTED', subtype: 'bot_message' }));
   await f.deliver(f.bridge, mention('217.3', { user: 'UFAKEBOTUSER', bot_id: 'BFAKE', subtype: 'bot_message' }));
-  assert.deepEqual(f.rows().map((r) => r.requester_kind), ['member', 'member', 'bot']);
+  await f.deliver(f.bridge, mention('217.4', { user: 'UFAKEBOTUSER', bot_id: 'BFAKE' }));
+  assert.deepEqual(f.rows().map((r) => [r.message_ts, r.requester_kind]), [['217.1', 'member'], ['217.2', 'member']]);
+  assert.equal(f.wakes.length, 2);
 });
 
 test("nobody is called a member when Owner's own workspace cannot be read", async (t) => {
@@ -714,9 +721,10 @@ test("the assistant's signature only marks a message as its own when it comes fr
   assert.equal(f.wakes.length, 1);
 });
 
-test("the assistant bot's own messages in a channel are not recorded, even when they mention Owner; another bot's mention still is", async (t) => {
-  const f = fixture(t, { entries: ['mention'] });
+test("the assistant bot's own messages in a channel are not recorded, even when trusted; a trusted other bot's mention still is, while untrusted bots are filtered", async (t) => {
+  const f = fixture(t, { entries: ['mention'], trustedBots: ['UFAKEOTHERBOT'] }, { users: { UFAKEOTHERBOT: { is_bot: true }, UFAKEUNTRUSTED: { is_bot: true } } });
   await f.deliver(f.bridge, mention('317.1', { user: ASSISTANT_BOT, bot_id: 'BFAKESIRI1', subtype: 'bot_message', text: `<@${OWNER}> synthetic result` }));
+  await f.deliver(f.bridge, mention('317.2', { user: 'UFAKEUNTRUSTED', bot_id: 'BFAKEUNTRUSTED', subtype: 'bot_message', text: `<@${OWNER}> synthetic noise` }));
   assert.equal(f.rows().length, 0);
   await f.deliver(f.bridge, mention('318.1', { user: 'UFAKEOTHERBOT', bot_id: 'BFAKEOTHER', subtype: 'bot_message', text: `<@${OWNER}> synthetic review done` }));
   assert.deepEqual(f.rows().map((r) => r.message_ts), ['318.1']);

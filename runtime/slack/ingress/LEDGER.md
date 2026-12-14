@@ -77,7 +77,7 @@
 
 ### 哪些消息入账
 
-- **`mention`**：正文或 blocks 明确 `<@Owner>`（Bot/应用 `@Owner` 同样入账，身份标为 `bot`）。
+- **`mention`**：正文或 blocks 明确 `<@Owner>`。**默认过滤纯 Bot 消息**（含 `bot_message` 及 `is_bot: true` 的 Bot 用户，避免与原频道通知双重提醒），仅 `trustedBots` 白名单中的 Bot 放行；公司员工经应用用个人 token 代发不受影响。需要助理接手某条 Bot 消息时，由 Owner 主动点 `:eyes:` 或 `@Siri`。
 - **`group`**：消息 `@` 了 `mentionGroups` 中的用户组（`<!subteam^S…>`）且未直接 `@Owner`，立即唤醒由 Siri 判断是否相关。
 - **`dm`**：管别人在 1:1 私聊、多人私聊里的全部消息。**不开时**这些消息一律不入账，私聊里的 `@Owner`、`@用户组` 也不入账，Owner 要助理接手时自己加 `:eyes:` 或 `@自己`（Owner 的配置不开，2026-12-08）。**开了时**，**非工作时间**发给 Owner 的人类私聊（不含应用/Bot 通知）入账，工作时间到达的不入账；私聊内明确 `@Owner` 走 `mention` 随时立即唤醒。若私聊入账后、唤醒前 Owner 已自己回复，bridge 直接将其结为知会（`owner_replied`）且不唤醒。
 - **`eyes`**：Owner 给任意消息添加 `:eyes:`（入账对象是被加表情的原消息）。
@@ -190,11 +190,11 @@ node slack-cli.mjs react|unreact <channel> <timestamp> <name>
 
 当 `ownerChannel: "slack_bot"` 且配置了 `SLACK_BOT_TOKEN` 时启用，采用**「可变主楼状态卡 + 只增不改 Thread 历史」**模式：
 
-- **主楼状态卡**：加粗 `图标 状态｜主题` + 来源/频道/编号/原消息链接 + ≤ 120 字短摘要。
-  - `awaiting_approval` 挂 `[ ✅ 批准 ]` `[ ✏️ 补充/改方案 ]` `[ 🙋 我来手动办 ]` `[ ❌ 拒绝 ]`
-  - `awaiting_owner` 挂 `[ ✅ 我已办完 ]` `[ 🤖 交给 Siri 办 ]` `[ ✏️ 补充并交给 Siri ]` `[ ⚪ 不用处理 ]`
+- **主楼状态卡（按对话合并复用）**：加粗 `图标 状态｜主题` + 来源/频道/编号/原消息链接 + ≤ 120 字短摘要。同一个 `conversation` 后续再产生新事项通知时，原地刷新已有主楼状态卡并把详情追加到该主楼 thread，不再反复弹新的顶层卡。
+  - `awaiting_approval` 挂 `[ ✅ 批准 ]` `[ ✏️ 补充/改方案 ]` `[ 🙋 我来手动办 ]` `[ ❌ 拒绝 ]`（默认排工作时间提醒）
+  - `awaiting_owner` 挂 `[ ✅ 我已办完 ]` `[ 🤖 交给 Siri 办 ]` `[ ✏️ 补充并交给 Siri ]` `[ ⚪ 不用处理 ]`（默认不排延迟提醒，只进每日简报；显式传 `--remind-at` 仍可提醒）
   - 进入在办或终态（`🔵` / `✅` / `⚪`）时原地 `chat.update` 主楼并清空按钮；Owner 在原频道 thread 自己回复后，自动静音该对话下等待卡片的后续提醒并在主楼标注 `原 thread 已回复`。
-- **Thread 历史（Append-only）**：首次通知后立刻在 thread 追加第 1 条完整正文；无文本输入的一键按钮只原地更新主楼不再刷 thread，仅用户填写了补充说明或拒绝原因时才追加进 thread。
+- **Thread 历史（Append-only）**：首次通知后立刻在 thread 追加第 1 条完整正文；卡内后续追加仅 `remind` 与 `approval` 显式 `@Owner`，`note` / `done` / `withheld` / `owner` 静默追加不强弹窗；无文本输入的一键按钮只原地更新主楼不再刷 thread，仅用户填写了补充说明或拒绝原因时才追加进 thread。
 - **交互按钮回调**：bridge 复用 Socket Mode 接收 `block_actions` 与 `view_submission`，硬校验 `user.id === Owner`。点「批准 / 交给 Siri 办」直接 `approve` 并唤醒 Siri；点「我来手动办」将 `semi` 原地转为 `manual`（不取消，做完前置准备后仍可点「交给 Siri 办」或「我已办完」）；点「补充/改方案」弹窗输入前置条件或意见，默认仅唤醒 Siri 按意见调整/准备（不放行），也可选「附条件批准放行」；点「拒绝」弹出原因输入框提交后 `stop`；点「我已办完」走 `resolveVerified`；并兼容旧卡片的「静音提醒」。`guard.notifyUnprotected: false` 时非受保护规则同步静默生效，不再发 Bot DM。
 - **每日简报收敛**：主楼只发 1 行各组计数；有未结待办时 thread 仅展开待办（每组最多 15 条、摘要 ≤ 70 字），已归档组只计总数；无未结待办时只发主楼一行。
 - **私聊访问隔离**：Bot DM 仅服务 Owner。其他人私聊 Bot 一律不入账，仅以英文礼貌说明这是 Owner 的个人助理（每会话每天最多回复一次）。
