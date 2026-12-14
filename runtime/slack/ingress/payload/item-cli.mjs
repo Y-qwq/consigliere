@@ -11,7 +11,7 @@ const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const USAGE = `Usage: node item-cli.mjs <command>
   list [--open] [--status <status>] [--conversation <key>] [--session <id>]
   show <id>
-  outcome <id> <${OUTCOMES.join('|')}> [--topic <short topic>] [--summary <text>] [--remind-at <ISO time>] [--confirmed <owner's words>]
+  outcome <id> <${OUTCOMES.join('|')}> [--topic <short topic>] [--thread-title <thread title>] [--summary <text>] [--remind-at <ISO time>] [--confirmed <owner's words>]
   approve <id> [--note <text>]
   link <id> --session <id>
   dispatch <id> --session <id> [--lookback-minutes <n>]
@@ -87,7 +87,7 @@ export function runItemCli(argv, { baseDir = BASE_DIR, now = () => Date.now() } 
         // Owner 本人已经说了可以做（例如他 @自己 交办时点名的外部变更）：记结局的同时记下他的原话，不再去问他。
         const confirmed = text(flags.confirmed);
         if (flags.confirmed !== undefined && (!confirmed || !['semi', 'manual'].includes(extra))) throw fail('CONFIRMED_INVALID');
-        const item = store.setOutcome(id, extra, { summary: text(flags.summary), remindAt, topic: text(flags.topic) });
+        const item = store.setOutcome(id, extra, { summary: text(flags.summary), remindAt, topic: text(flags.topic), threadTitle: text(flags['thread-title']) });
         return changed(confirmed ? store.approve(item.id, confirmed) : item);
       }
       case 'approve': {

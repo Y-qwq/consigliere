@@ -698,31 +698,38 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
   }
 
   // 一个 thread 就是一个会话，里面可能挂着几件事（同一 thread 里接着交办、在通知下回复、频道里多次 @Owner）：
-  // 状态取最需要注意的那件（等人 > 在办 > 空闲），标题跟着 thread 里的第一件事走，不随后来的事来回改。
+  // 状态取最需要注意的那件（等人 > 在办 > 空闲）；
+  // 标题优先取该 thread 里最早显式定下的 thread_title（代表整个 thread 在聊什么），未传时回退到第一件事的 topic，不随后来的事来回改。
   async function syncThread(item, { channel: ch, threadTs, statusOf, counts, placeholder }) {
     if (!statusOf(item)) return { synced: false, reason: 'not_needed' };
     try {
-      const siblings = (getStore()?.threadItems?.(ch, threadTs) || []).filter(counts);
-      const items = siblings.some((i) => i.id === item.id) ? siblings.map((i) => (i.id === item.id ? item : i)) : [...siblings, item];
+      const rawSiblings = getStore()?.threadItems?.(ch, threadTs) || [];
+      const allItems = (rawSiblings.some((i) => i.id === item.id) ? rawSiblings.map((i) => (i.id === item.id ? item : i)) : [...rawSiblings, item])
+        .sort((a, b) => a.id - b.id);
+      const items = allItems.filter(counts);
+      if (!items.length) return { synced: false, reason: 'not_needed' };
       const statuses = items.map(statusOf);
       const status = SESSION_PRIORITY.find((s) => statuses.includes(s));
-      const first = items.reduce((a, b) => (a.id <= b.id ? a : b));
+      const first = items[0];
       // bot 私聊里先用摘要或编号占位；频道里只用主题（摘要是写给 Owner 的，编号对别人没意义），没有主题时不带标题，由 Slack 显示默认名。
       // Slack 不收标题里的 `#`：建会话时开头的被去掉、中间的变成 `_`，改名时直接报 invalid_name。发出去前统一去掉。
       const sessionTitle = (t) => oneLine(safeText(t).replace(/#/g, ''), 60).trim() || null;
+      const explicitThreadTitle = allItems.find((i) => i.thread_title)?.thread_title || null;
+      const desiredSource = explicitThreadTitle || first.topic || null;
       const fallbacks = placeholder ? [String(first.id), sessionTitle(first.summary || String(first.id))] : [];
-      const title = first.topic ? sessionTitle(first.topic) : fallbacks.at(-1) ?? null;
+      const title = desiredSource ? sessionTitle(desiredSource) : fallbacks.at(-1) ?? null;
       const res = await botApi('agents.sessions.setStatus', {
         channel_id: ch, thread_ts: threadTs, status, ...(title ? { title } : {}), initiator_user_id: ownerId,
       });
       if (!res.ok) return { synced: false, reason: res.error || 'SLACK_SESSION_FAILED' };
-      // title 只在建会话时生效。建的时候还没有主题、先占位或没带标题的，等助理定了主题再改名一次；
-      // 其它标题（已经是主题，别的 agent 起的，或有人在 Slack 里改过的）不动。
+      // title 只在建会话时生效。建的时候还没有主题、先占位或没带标题（或先用了第一件事的 topic、后来补上了整楼 thread_title）的，再改名一次；
+      // 其它标题（已经是最终标题，别的 agent 起的，或有人在 Slack 里改过的）不动。
       // 之前带 `#` 建的会话（`#859` 存成 `859`，`a #1` 存成 `a _1`）：比对时按 Slack 的改法还原，
       // 还原后就是这个主题的，说明是我们自己的标题被 Slack 改坏了，也改成干净的。
       const norm = (t) => String(t ?? '').replace(/(^|\s)[#_]/g, '$1').replace(/#/g, '').replace(/\s+/g, ' ').trim();
-      const ours = !norm(res.title) || norm(res.title) === norm(title) || fallbacks.some((f) => norm(f) === norm(res.title));
-      if (first.topic && title && res.title !== title && ours) {
+      const replaceable = [...fallbacks, ...(explicitThreadTitle && first.topic ? [sessionTitle(first.topic)] : [])].filter(Boolean);
+      const ours = !norm(res.title) || norm(res.title) === norm(title) || replaceable.some((f) => norm(f) === norm(res.title));
+      if (desiredSource && title && res.title !== title && ours) {
         const renamed = await botApi('agents.sessions.rename', { channel_id: ch, thread_ts: threadTs, title });
         if (!renamed.ok) return { synced: true, status, reason: renamed.error || 'SLACK_SESSION_RENAME_FAILED' };
       }

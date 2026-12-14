@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS items (
   closed_at INTEGER,
   eyes_by TEXT,
   topic TEXT,
+  thread_title TEXT,
   reply_as TEXT,
   question TEXT,
   closed_by TEXT,
@@ -232,6 +233,9 @@ export function openItems(file, { now = () => Date.now() } = {}) {
   if (!db.prepare("SELECT 1 FROM pragma_table_info('items') WHERE name = 'topic'").get()) {
     db.exec('ALTER TABLE items ADD COLUMN topic TEXT');
   }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('items') WHERE name = 'thread_title'").get()) {
+    db.exec('ALTER TABLE items ADD COLUMN thread_title TEXT');
+  }
   if (!db.prepare("SELECT 1 FROM pragma_table_info('items') WHERE name = 'reply_as'").get()) {
     db.exec('ALTER TABLE items ADD COLUMN reply_as TEXT');
   }
@@ -404,15 +408,16 @@ export function openItems(file, { now = () => Date.now() } = {}) {
     },
 
     // 记结局。自动进入处理中；半自动等 Owner 确认；手动等 Owner 处理；知会直接结掉。
-    // topic 是助理给这件事起的短主题，发给 Owner 的通知第一行用它（Owner 2026-11-17）。
-    setOutcome(id, outcome, { summary = null, remindAt = null, topic = null } = {}) {
+    // topic 是助理给这件事起的短主题，发给 Owner 的通知第一行用它（Owner 2026-11-17）；
+    // threadTitle 是整个 thread 在聊什么的短标题，用于 Slack agent 会话标题（不传时回退到第一件事的 topic）。
+    setOutcome(id, outcome, { summary = null, remindAt = null, topic = null, threadTitle = null } = {}) {
       if (!OUTCOMES.includes(outcome)) throw Object.assign(new Error('OUTCOME_INVALID'), { code: 'OUTCOME_INVALID' });
       const item = mustGet(id);
       if (!OPEN_STATUSES.includes(item.status)) throw Object.assign(new Error('ITEM_CLOSED'), { code: 'ITEM_CLOSED' });
       if (outcome === 'auto' || outcome === 'fyi') mustNotAwaitApproval(item);
       if (outcome === 'auto') mustBeMemberOrApproved(item);
       const status = { auto: 'in_progress', semi: 'awaiting_approval', manual: 'awaiting_owner', fyi: 'done' }[outcome];
-      run('UPDATE items SET outcome = ?, status = ?, summary = COALESCE(?, summary), topic = COALESCE(?, topic) WHERE id = ?', outcome, status, summary, topic, item.id);
+      run('UPDATE items SET outcome = ?, status = ?, summary = COALESCE(?, summary), topic = COALESCE(?, topic), thread_title = COALESCE(?, thread_title) WHERE id = ?', outcome, status, summary, topic, threadTitle, item.id);
       if (status === 'in_progress') armLookback(item.id, null);
       if (status === 'awaiting_approval' || status === 'awaiting_owner') {
         run('UPDATE items SET remind_at = ?, reminded = 0 WHERE id = ?', remindAt, item.id);

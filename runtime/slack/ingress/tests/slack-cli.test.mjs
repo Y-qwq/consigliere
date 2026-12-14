@@ -1279,6 +1279,58 @@ test('with agent sessions on, a channel thread where the assistant visibly works
   assert.notEqual(outcome.head, 'failed');
 });
 
+test('with agent sessions on, --thread-title sets the overall thread session title without conflating it with a single task --topic', async (t) => {
+  const sessionCalls = [];
+  const titles = new Map();
+  const base = botSlack();
+  const slack = (call, token) => {
+    if (call.method.startsWith('agents.sessions.')) {
+      sessionCalls.push(call);
+      const key = `${call.body.channel_id}:${call.body.thread_ts}`;
+      if (call.method === 'agents.sessions.rename' || !titles.has(key)) titles.set(key, call.body.title ?? null);
+      return { ok: true, status: call.body.status, ...(titles.get(key) ? { title: titles.get(key) } : {}) };
+    }
+    return base(call, token);
+  };
+  const f = fixture(t, { slack, bot: true, ledger: { agentSessions: true, channelIdentity: 'bot' } });
+  const record = (...argv) => runItemCommand(argv, { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now });
+
+  // 场景 1：频道 thread 首次交办子任务时传入 --thread-title，会话标题用整楼主题，item 通知保留单次任务 topic。
+  const subtask = f.withStore((store) => {
+    const { item } = store.record({ channel: 'CFAKECHAN1', messageTs: '590.5', threadTs: '590.0', conversation: 'CFAKECHAN1:590.0', requester: OWNER_ID, entry: 'self' });
+    return store.enrich(item.id, { requesterKind: 'owner' });
+  });
+  const res1 = await record('outcome', String(subtask.id), 'semi', '--topic', 'check failing synthetic test', '--thread-title', 'synthetic release #42 discussion', '--summary', 'check CI logs');
+  assert.equal(res1.item.topic, 'check failing synthetic test');
+  assert.equal(res1.item.thread_title, 'synthetic release #42 discussion');
+  assert.equal(titles.get('CFAKECHAN1:590.0'), 'synthetic release 42 discussion');
+
+  // 场景 2：频道 thread 先有未在频道露面的 semi 事项定下 --thread-title，随后同一 thread 首次交办子任务（未传 --thread-title）时继承整楼标题。
+  const [earlier, followup] = f.withStore((store) => {
+    const a = store.enrich(store.record({ channel: 'CFAKECHAN1', messageTs: '591.1', threadTs: '591.0', conversation: 'CFAKECHAN1:591.0', requester: 'UFAKEASKER', entry: 'mention' }).item.id, { requesterKind: 'member' });
+    const b = store.enrich(store.record({ channel: 'CFAKECHAN1', messageTs: '591.9', threadTs: '591.0', conversation: 'CFAKECHAN1:591.0', requester: OWNER_ID, entry: 'self' }).item.id, { requesterKind: 'owner' });
+    return [a, b];
+  });
+  await record('outcome', String(earlier.id), 'semi', '--topic', 'approve synthetic release', '--thread-title', 'synthetic release overall thread', '--summary', 'approve release');
+  assert.equal(titles.has('CFAKECHAN1:591.0'), false, 'channel session is not created while assistant stays private');
+  await record('outcome', String(followup.id), 'auto', '--topic', 'add synthetic reviewer');
+  assert.equal(titles.get('CFAKECHAN1:591.0'), 'synthetic release overall thread');
+
+  // 场景 3：先用 topic 建了会话，补传 --thread-title 可纠偏一次；若用户在 Slack 里手改过标题则不覆盖。
+  const late = f.withStore((store) => {
+    const { item } = store.record({ channel: 'CFAKECHAN1', messageTs: '592.2', threadTs: '592.0', conversation: 'CFAKECHAN1:592.0', requester: OWNER_ID, entry: 'self' });
+    return store.enrich(item.id, { requesterKind: 'owner' });
+  });
+  await record('outcome', String(late.id), 'auto', '--topic', 'narrow first task');
+  assert.equal(titles.get('CFAKECHAN1:592.0'), 'narrow first task');
+  await record('outcome', String(late.id), 'auto', '--thread-title', 'broad thread subject');
+  assert.equal(titles.get('CFAKECHAN1:592.0'), 'broad thread subject');
+
+  titles.set('CFAKECHAN1:592.0', 'human edited title');
+  await record('outcome', String(late.id), 'auto', '--thread-title', 'should not overwrite');
+  assert.equal(titles.get('CFAKECHAN1:592.0'), 'human edited title');
+});
+
 test('buildPlanBlock validates schema and extracts text for secret scanning', () => {
   const valid = buildPlanBlock({
     title: '合成任务进度',

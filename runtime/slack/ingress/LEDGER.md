@@ -123,7 +123,7 @@ bridge 在 ACK 之后、唤醒之前调用 `users.info` 识别发送者身份并
 ```bash
 node item-cli.mjs list [--open] [--status <status>] [--conversation <key>] [--session <id>]
 node item-cli.mjs show <id>
-node item-cli.mjs outcome <id> <auto|semi|manual|fyi> [--topic <短主题>] [--summary <text>] [--remind-at <ISO>]
+node item-cli.mjs outcome <id> <auto|semi|manual|fyi> [--topic <短主题>] [--thread-title <整个 thread 在聊什么>] [--summary <text>] [--remind-at <ISO>]
 node item-cli.mjs approve <id> [--note <text>]
 node item-cli.mjs link <id> --session <id>
 node item-cli.mjs dispatch <id> --session <id> [--lookback-minutes <n>]
@@ -211,7 +211,7 @@ Slack app 开启 Agent（manifest `features.agent_view`，带 `assistant:write`�
 | 请求方是别人的 `awaiting_requester`、`done`、`stopped` | `active`（不用 `closed`：Owner 在 thread 里再说话时这件事还要接着办） |
 
 - 一个 thread 里挂着几件事（Owner 在同一 thread 接着交办、或在通知下回复）时共用一个会话：状态取最需要注意的一件（`suspended` > `processing` > `active`）。
-- 标题由 Siri 记结局时写的主题（`item-cli outcome --topic`）而来，取该 thread 第一件事的主题（没有时先用摘要或编号占位，≤ 60 字）；助理定了主题后从占位改名一次，之后不再改，Owner 在 Slack 里手改的标题也不覆盖。Slack 不收标题里的 `#`（建会话时开头的去掉、中间的变成 `_`，改名直接报 `invalid_name`），发出的标题统一去掉 `#`；判断“还是占位”时按 Slack 的改法还原后比对。
+- 标题优先取该 thread 里最早显式定下的 `thread_title`（`item-cli outcome --thread-title`，代表整个 thread 整体在聊什么，即使它记录在先到达的 `semi`/`manual` 事项上也能被后续频道会话继承）；未传时回退到该 thread 第一件事的 `topic`（`--topic`），都没有时 bot 私聊用摘要或编号占位（≤ 60 字）。助理定了标题后从占位或旧 `topic` 改名一次，之后不再来回改，Owner 或他人在 Slack 里手改的标题也不覆盖。Slack 不收标题里的 `#`（建会话时开头的去掉、中间的变成 `_`，改名直接报 `invalid_name`），发出的标题统一去掉 `#`；判断“还是占位”时按 Slack 的改法还原后比对。
 - **频道 thread 也建会话（Owner 2026-12-02，不限频道）**：仅当助理在那个 thread 里看得见地干活——自动档、Owner 当场 `@Siri`/`@自己` 交办，或已用 bot 身份回过话。频道里的人都看得到状态和标题，所以口径不同：
   - 在办 `processing`；在等请求方回答 `suspended`；等 Owner 确认/处理、办完、叫停一律 `active`，不把"等 Owner"公开出去。
   - 标题只用主题，不用摘要或编号占位；没有主题时不带标题（Slack 显示默认名），有了主题再改名一次。
