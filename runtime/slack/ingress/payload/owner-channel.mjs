@@ -255,11 +255,11 @@ const CONTAINER_ALLOWED_CHILDREN = new Set([
   'actions', 'context', 'divider', 'file', 'header', 'image', 'input', 'rich_text', 'section', 'table', 'video',
 ]);
 
-// 把常见行内 Markdown（[label](url)、`code`、**bold**）转成 Slack rich_text_section elements。
+// 把常见行内 Markdown（[label](url)、`code`、**bold**、~~strike~~）转成 Slack rich_text_section elements。
 function parseInlineRichText(str) {
   const input = String(str ?? '');
   const elements = [];
-  const tokenRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+  const tokenRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~/g;
   let last = 0;
   for (const m of input.matchAll(tokenRe)) {
     if (m.index > last) elements.push({ type: 'text', text: input.slice(last, m.index) });
@@ -269,11 +269,118 @@ function parseInlineRichText(str) {
       elements.push({ type: 'text', text: m[3], style: { code: true } });
     } else if (m[4] !== undefined) {
       elements.push({ type: 'text', text: m[4], style: { bold: true } });
+    } else if (m[5] !== undefined) {
+      elements.push({ type: 'text', text: m[5], style: { strike: true } });
     }
     last = m.index + m[0].length;
   }
   if (last < input.length) elements.push({ type: 'text', text: input.slice(last) });
   return elements.length ? elements : [{ type: 'text', text: input }];
+}
+
+const INLINE_MARKDOWN_RE = /\[[^\]]+\]\(https?:\/\/[^\s)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~/;
+
+// 把标准 Markdown 转成 Slack 原生 `rich_text` 块：支持段落、标题、无序/有序多级列表、引用块、代码块与行内样式。
+// 相比 Slack `markdown` 块，结构化 `rich_text` 不会因中文标点紧贴 `**加粗**` 出现星号外露。
+export function buildRichTextBlock(markdown, { blockId = null } = {}) {
+  const text = String(markdown ?? '').trim();
+  if (!text) return { error: 'INVALID_RICH_TEXT', detail: 'rich_text body must be a non-empty string' };
+  const lines = text.split('\n');
+  const elements = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    // 围栏代码块
+    if (line.trimStart().startsWith('```')) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !lines[i].trimStart().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      elements.push({
+        type: 'rich_text_preformatted',
+        elements: [{ type: 'text', text: codeLines.join('\n') || ' ' }],
+      });
+      continue;
+    }
+
+    // 引用块（连续 > 行合并）
+    if (/^\s*>\s?/.test(line)) {
+      const quoteLines = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      const qEls = [];
+      for (let q = 0; q < quoteLines.length; q++) {
+        if (q > 0) qEls.push({ type: 'text', text: '\n' });
+        if (quoteLines[q]) qEls.push(...parseInlineRichText(quoteLines[q]));
+      }
+      elements.push({ type: 'rich_text_quote', elements: qEls.length ? qEls : [{ type: 'text', text: ' ' }] });
+      continue;
+    }
+
+    // 无序 / 有序列表（按同级同样式聚合为 rich_text_list，支持缩进层级 0..4）
+    const bulletMatch = line.match(/^(\s*)(?:[-*•])\s+(.*)$/);
+    const orderedMatch = !bulletMatch ? line.match(/^(\s*)\d+\.\s+(.*)$/) : null;
+    if (bulletMatch || orderedMatch) {
+      const style = bulletMatch ? 'bullet' : 'ordered';
+      const indent = Math.min(4, Math.floor(((bulletMatch || orderedMatch)[1].length) / 2));
+      const listItems = [];
+      while (i < lines.length) {
+        const bm = style === 'bullet' ? lines[i].match(/^(\s*)(?:[-*•])\s+(.*)$/) : null;
+        const om = style === 'ordered' ? lines[i].match(/^(\s*)\d+\.\s+(.*)$/) : null;
+        const m = bm || om;
+        if (!m) break;
+        const curIndent = Math.min(4, Math.floor(m[1].length / 2));
+        if (curIndent !== indent) break;
+        listItems.push({ type: 'rich_text_section', elements: parseInlineRichText(m[2].trim()) });
+        i++;
+      }
+      elements.push({ type: 'rich_text_list', style, indent, elements: listItems });
+      continue;
+    }
+
+    // 标题行（# .. ######）转为加粗段落
+    const headingMatch = line.match(/^#{1,6}\s+(.*)$/);
+    if (headingMatch) {
+      const headingEls = parseInlineRichText(headingMatch[1].trim()).map((el) => (
+        el.type === 'text' ? { ...el, style: { ...(el.style || {}), bold: true } } : el
+      ));
+      elements.push({ type: 'rich_text_section', elements: headingEls });
+      i++;
+      continue;
+    }
+
+    // 普通段落（直到空行或特殊块起点）
+    const paraLines = [];
+    while (
+      i < lines.length
+      && lines[i].trim()
+      && !lines[i].trimStart().startsWith('```')
+      && !/^\s*>\s?/.test(lines[i])
+      && !/^(\s*)(?:[-*•]|\d+\.)\s+/.test(lines[i])
+      && !/^#{1,6}\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    elements.push(buildTextRichSection(paraLines.join('\n')));
+  }
+
+  const block = {
+    type: 'rich_text',
+    block_id: blockId || `rt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    elements,
+  };
+  return {
+    block,
+    textForSecretScan: `${text}\n${JSON.stringify(block)}`,
+  };
 }
 
 function buildTextRichSection(text) {
@@ -464,6 +571,114 @@ export function buildLinkButtonsBlock(input, { blockId = null } = {}) {
     block,
     firstText: elements[0].text.text,
     textForSecretScan: `${scanParts.join('\n')}\n${JSON.stringify(block)}`,
+  };
+}
+
+const TABLE_MAX_COLS = 20;
+const TABLE_MAX_ROWS = 99; // 加上表头最多 100 行（Slack 原生 table 限制）
+const TABLE_ALIGNS = new Set(['left', 'center', 'right']);
+
+// 构造 Slack 原生 Block Kit `table` 块。
+// 输入：{ headers: string[], rows: string[][], align?: ('left'|'center'|'right')[] }。
+// 单元格含行内 Markdown（链接/加粗/代码/删除线）时自动转为 rich_text 单元格，纯文本用 raw_text。
+export function buildTableBlock(input, { blockId = null } = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { error: 'INVALID_TABLE', detail: 'table input must be a JSON object with headers and rows' };
+  }
+  const { headers, rows, align } = input;
+  if (!Array.isArray(headers) || headers.length === 0 || headers.length > TABLE_MAX_COLS) {
+    return { error: 'INVALID_TABLE', detail: `table.headers must be an array of 1..${TABLE_MAX_COLS} strings` };
+  }
+  if (!Array.isArray(rows) || rows.length === 0 || rows.length > TABLE_MAX_ROWS) {
+    return { error: 'INVALID_TABLE', detail: `table.rows must be an array of 1..${TABLE_MAX_ROWS} rows` };
+  }
+  const cols = headers.length;
+  const scanParts = [];
+  const toCell = (val, { allowRich = true } = {}) => {
+    const s = String(val ?? '').trim();
+    const text = s || ' ';
+    scanParts.push(text);
+    if (allowRich && INLINE_MARKDOWN_RE.test(text)) {
+      return {
+        type: 'rich_text',
+        elements: [{ type: 'rich_text_section', elements: parseInlineRichText(text) }],
+      };
+    }
+    return { type: 'raw_text', text };
+  };
+
+  const headerCells = [];
+  for (let c = 0; c < cols; c++) {
+    if (typeof headers[c] !== 'string' || !headers[c].trim()) {
+      return { error: 'INVALID_TABLE', detail: `table.headers[${c}] must be a non-empty string` };
+    }
+    headerCells.push(toCell(headers[c], { allowRich: false }));
+  }
+
+  const slackRows = [headerCells];
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    if (!Array.isArray(row) || row.length !== cols) {
+      return { error: 'INVALID_TABLE', detail: `table.rows[${r}] must be an array of ${cols} cells` };
+    }
+    const cells = [];
+    for (let c = 0; c < cols; c++) {
+      const cell = row[c];
+      if (cell !== null && cell !== undefined && typeof cell !== 'string' && typeof cell !== 'number' && typeof cell !== 'boolean') {
+        return { error: 'INVALID_TABLE', detail: `table.rows[${r}][${c}] must be a string, number, or boolean` };
+      }
+      cells.push(toCell(cell));
+    }
+    slackRows.push(cells);
+  }
+
+  let columnSettings = null;
+  if (align !== undefined && align !== null) {
+    if (!Array.isArray(align) || align.length !== cols) {
+      return { error: 'INVALID_TABLE', detail: `table.align must be an array of ${cols} alignments` };
+    }
+    columnSettings = [];
+    for (let c = 0; c < cols; c++) {
+      const a = align[c];
+      if (typeof a !== 'string' || !TABLE_ALIGNS.has(a)) {
+        return { error: 'INVALID_TABLE', detail: `table.align[${c}] must be 'left', 'center', or 'right'` };
+      }
+      columnSettings.push({ align: a, is_wrapped: true });
+    }
+  } else {
+    columnSettings = Array.from({ length: cols }, () => ({ is_wrapped: true }));
+  }
+
+  const block = {
+    type: 'table',
+    block_id: blockId || `tbl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    column_settings: columnSettings,
+    rows: slackRows,
+  };
+  return {
+    block,
+    headerSummary: headers.map((h) => h.trim()).join(' | '),
+    textForSecretScan: `${scanParts.join('\n')}\n${JSON.stringify(block)}`,
+  };
+}
+
+const CONTEXT_TEXT_MAX = 1000;
+
+// 构造 Slack 原生 `context` 底部小字元信息块（支持把 [label](url) 转成 Slack mrkdwn 链接）。
+export function buildContextBlock(input, { blockId = null } = {}) {
+  const raw = typeof input === 'string' ? input.trim() : '';
+  if (!raw || raw.length > CONTEXT_TEXT_MAX) {
+    return { error: 'INVALID_CONTEXT', detail: `context must be a non-empty string (<= ${CONTEXT_TEXT_MAX} chars)` };
+  }
+  const mrkdwn = raw.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<$2|$1>');
+  const block = {
+    type: 'context',
+    block_id: blockId || `ctx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    elements: [{ type: 'mrkdwn', text: mrkdwn }],
+  };
+  return {
+    block,
+    textForSecretScan: `${raw}\n${JSON.stringify(block)}`,
   };
 }
 
@@ -711,22 +926,23 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
     const blocks = extraBlocks?.length ? [{ type: 'markdown', text: fitMarkdown(headText) }, ...extraBlocks] : null;
     return post(headText, { itemId: item.id, kind: 'private', blocks });
   }
-  async function sendPrivately(item, body, { summary = null, extraBlocks = null } = {}) {
+  async function sendPrivately(item, body, { summary = null, extraBlocks = null, richText = false } = {}) {
     const cleanSummary = summary ? String(summary).trim() : null;
     if (cleanSummary && findSecret(cleanSummary)) return { sent: false, reason: 'SECRET_PATTERN' };
     if (findSecret(body)) return { sent: false, reason: 'SECRET_PATTERN' };
     if (extraBlocks?.length && findSecret(JSON.stringify(extraBlocks))) return { sent: false, reason: 'SECRET_PATTERN' };
     if (!cleanSummary && isLongForTopLevel(body)) return { sent: false, reason: 'SUMMARY_REQUIRED' };
+    const toBodyBlock = (t) => (richText ? buildRichTextBlock(t).block : { type: 'markdown', text: fitMarkdown(t) });
     if (!cleanSummary) {
       const text = await privateText(item, body);
-      const blocks = extraBlocks?.length ? [{ type: 'markdown', text: fitMarkdown(text) }, ...extraBlocks] : null;
+      const blocks = (richText || extraBlocks?.length) ? [toBodyBlock(text), ...(extraBlocks || [])] : null;
       return post(text, { itemId: item.id, kind: 'private', blocks });
     }
     const headRes = await postPrivateHead(item, cleanSummary, { extraBlocks });
     if (!headRes.sent || !body) return headRes;
     const detailTs = [];
     for (const chunk of splitMarkdown(body)) {
-      const part = await post(chunk, { threadTs: headRes.ts, itemId: item.id, kind: 'private_detail' });
+      const part = await post(chunk, { threadTs: headRes.ts, itemId: item.id, kind: 'private_detail', blocks: richText ? [toBodyBlock(chunk)] : null });
       if (!part.sent) return { ...headRes, detailTs, detailError: part.reason };
       detailTs.push(part.ts);
     }

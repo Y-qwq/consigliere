@@ -159,14 +159,14 @@ node item-cli.mjs brief [--since <ISO>]
 ## 出口闸门（`slack-cli.mjs`）
 
 ```bash
-node slack-cli.mjs reply-item <id> [正文...] [--image <路径>]... [--plan-file <plan.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--as-owner | --to-owner [--summary <一两行摘要>]]
+node slack-cli.mjs reply-item <id> [正文...] [--image <路径>]... [--rich-text] [--plan-file <plan.json>] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] [--as-owner | --to-owner [--summary <一两行摘要>]]
 node slack-cli.mjs plan-item <id> (--plan-file <plan.json> [--text "<一句话进展>"] | --clear)
 node slack-cli.mjs eyes-item <id>
 node slack-cli.mjs thread-item <id>
 node slack-cli.mjs notify-item <id> <要问 Owner 的话...>
-node slack-cli.mjs tell-owner --topic <主题> [--summary <一两行摘要>] [--container-file <container.json>] [--buttons-file <buttons.json>] [正文...]
+node slack-cli.mjs tell-owner --topic <主题> [--summary <一两行摘要>] [--rich-text] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] [正文...]
 node slack-cli.mjs reply|send <channel> <thread_ts|-> <正文...> [--as-owner]
-node slack-cli.mjs update <channel> <ts> [正文...] [--plan-file <plan.json>] [--container-file <container.json>] [--buttons-file <buttons.json>]
+node slack-cli.mjs update <channel> <ts> [正文...] [--rich-text] [--plan-file <plan.json>] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>]
 node slack-cli.mjs react|unreact <channel> <timestamp> <name>
 ```
 
@@ -178,6 +178,9 @@ node slack-cli.mjs react|unreact <channel> <timestamp> <name>
 - **内容防泄漏**：发送前使用与 `tools/secret_scan.py` 一致的密钥正则（含 Slack app token）扫描正文；命中则阻断发送（退出码 `2`，错误码 `SECRET_PATTERN`），`reply-item` 同时将该事项降为 `manual` 通知 Owner。
 - **原生 Slack `plan` 进度块**：`reply-item --plan-file`（仅 bot 身份）、`update --plan-file` 与 `plan-item` 支持嵌入并原地刷新 Slack 原生 `plan` Block Kit 块（`type: "plan"`，`tasks[].status` 支持 `pending`/`in_progress`/`complete`/`error`，可带 `sources` URL 胶囊与 `output`）；每次更新自动生成新的 `block_id` 避免客户端缓存不重绘，同时全部文案照常经过 `findSecret` 出站扫描。`plan-item` 会把进度条持久挂在该事项的 Bot 私聊主楼状态卡内（或 bot 私聊交办 thread 的固定进度消息上，上方附一行 Markdown 进展说明：传 `--text` 用自定义文案，未传按步骤状态自动生成）并随后续状态刷新保留，直到 `--clear`。
 - **原生 Slack `container` 可折叠容器块**：`reply-item --container-file`（仅 bot 身份或 `--to-owner`）、`update --container-file` 与 `tell-owner --container-file` 支持嵌入 1–5 个 Slack 原生 `container` 块（`type: "container"`，默认 `is_collapsible: true`、`default_collapsed: true`，可与正文、`--plan-file`、`--buttons-file` 自由组合）；JSON 支持 `title`（≤ 150 字）、可选 `subtitle`、`text` / `items` 简写（自动转为 `rich_text` 并解析行内 `**bold**` / `` `code` `` / `[label](url)`）或原生 `child_blocks`（1–10 块，拒绝 Slack 不支持的 `markdown` 等子块类型）。每次构造生成新的 `block_id`，且完整块 JSON 经过 `findSecret` 出站扫描。默认保持单列清晰分节，避免把长文本硬塞进 `section.fields` 双栏。
+- **结构化 `rich_text` 正文（`--rich-text`）**：`reply-item`、`update`、`tell-owner` 支持将 Markdown 正文渲染为 Slack 原生 `rich_text` 块（支持段落、标题、多级缩进无序/有序列表、引用块、代码块及行内 `**bold**` / `` `code` `` / `~~strike~~` / `[label](url)`），彻底规避中文标点紧贴 `**加粗**` 导致的星号外露。
+- **原生 Slack `table` 表格块（`--table-file`）**：支持在 `reply-item`、`update`、`tell-owner` 中嵌入 1 个 Slack 原生 `table` 块（`headers` 1–20 列、`rows` 1–99 行、可选 `align: left|center|right`）；单元格含行内 Markdown 时自动转为 `rich_text` 单元格，纯文本为 `raw_text`，全部内容经 `findSecret` 出站扫描。
+- **底部小字元信息（`--context`）**：支持在消息最底部附浅灰色 `context` 块（≤ 1000 字，自动转换 `[label](url)` 并经 `findSecret` 出站扫描）。
 - **关键链接 URL 按钮（`actions` 块）**：`reply-item --buttons-file`（仅 bot 身份或 `--to-owner`）、`update --buttons-file` 与 `tell-owner --buttons-file` 支持在消息底部附一排 1–5 个纯外链按钮（JSON 数组 `[{ text, url, style? }]`，`style` 支持 `primary` / `danger`，仅允许 `http://` / `https://` URL，全部文案与 URL 经 `findSecret` 出站扫描）；点击纯外链按钮由 Slack 客户端直接打开浏览器，`bridge.mjs` 对 `link_*` 外链回调静默忽略。
 - **图片校验**：`--image` 最多 10 张、单张 ≤ 20 MB，按文件头魔数校验 PNG/JPEG/GIF/WebP（不信扩展名），图文通过 `files.completeUploadExternal` 合为同一条消息发出。
 - **超长分段与原地更新**：`send` / `reply` 超过 11,800 字符按段落自动续发至同一 thread；`update` 仅允许编辑 Bot 自身消息，并自动截断顶层 fallback preview 以避开 Slack `msg_too_long`。

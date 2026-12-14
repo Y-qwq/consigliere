@@ -10,7 +10,7 @@ const payloadDir = path.join(here, '..', 'payload');
 const { runCli, findSecret } = await import(pathToFileURL(path.join(payloadDir, 'slack-cli.mjs')));
 const { openItems } = await import(pathToFileURL(path.join(payloadDir, 'items.mjs')));
 const { runItemCommand } = await import(pathToFileURL(path.join(payloadDir, 'item-cli.mjs')));
-const { buildPlanBlock, buildContainerBlocks, buildLinkButtonsBlock } = await import(pathToFileURL(path.join(payloadDir, 'owner-channel.mjs')));
+const { buildPlanBlock, buildContainerBlocks, buildLinkButtonsBlock, buildTableBlock, buildContextBlock, buildRichTextBlock } = await import(pathToFileURL(path.join(payloadDir, 'owner-channel.mjs')));
 
 const SIG_AUTOPILOT = "✦ Owner's Siri · AI Autopilot";
 const SIG_TRIGGERED = "✦ Owner's Siri · Triggered by Owner";
@@ -1706,4 +1706,115 @@ test('reply-item, update, and tell-owner support --buttons-file with secret scan
   assert.equal((await f.cli('reply-item', String(f.item.id), '安全正文', '--buttons-file', secretButtons)).code, 2);
   assert.equal((await f.cli('tell-owner', '--topic', '报告', '--buttons-file', secretButtons, '安全正文')).code, 2);
   assert.equal((await f.cli('update', 'CFAKECHAN1', '930.1', '--buttons-file', secretButtons)).code, 2);
+});
+
+test('buildRichTextBlock, buildTableBlock, and buildContextBlock validate schemas and convert markdown cleanly', () => {
+  // 1) rich_text: 彻底避免中文标点紧贴加粗星号外露，支持多级列表、引用、代码块与删除线。
+  const rt = buildRichTextBlock([
+    '## 巡检结论',
+    '**把"受阻"记成"跳过"**（已证实）并修复 ~~旧逻辑~~ `foo()` [PR #1](https://example.com/pr/1)',
+    '> 引用说明',
+    '- 第一项',
+    '  - 子项',
+    '1. 步骤一',
+    '```js',
+    'const x = 1;',
+    '```',
+  ].join('\n'), { blockId: 'rt_fixed' });
+  assert.equal(rt.error, undefined);
+  assert.equal(rt.block.type, 'rich_text');
+  assert.equal(rt.block.block_id, 'rt_fixed');
+  assert.deepEqual(rt.block.elements.map((e) => e.type), [
+    'rich_text_section',
+    'rich_text_section',
+    'rich_text_quote',
+    'rich_text_list',
+    'rich_text_list',
+    'rich_text_list',
+    'rich_text_preformatted',
+  ]);
+  assert.equal(rt.block.elements[1].elements[0].text, '把"受阻"记成"跳过"');
+  assert.deepEqual(rt.block.elements[1].elements[0].style, { bold: true });
+  assert.equal(rt.block.elements[4].indent, 1);
+  assert.equal(rt.block.elements[5].style, 'ordered');
+  assert.equal(buildRichTextBlock('   ').error, 'INVALID_RICH_TEXT');
+
+  // 2) table: 纯文本用 raw_text，含行内 Markdown 的单元格自动转 rich_text。
+  const tbl = buildTableBlock({
+    headers: ['仓库', '状态', '说明'],
+    rows: [
+      ['[repo-a #1](https://example.com/1)', '✅ 通过', '**无阻塞** 项'],
+      ['repo-b', '🟡 待修', '纯文本说明'],
+    ],
+    align: ['left', 'center', 'left'],
+  }, { blockId: 'tbl_fixed' });
+  assert.equal(tbl.error, undefined);
+  assert.equal(tbl.block.type, 'table');
+  assert.equal(tbl.block.rows.length, 3);
+  assert.equal(tbl.block.rows[0][0].type, 'raw_text');
+  assert.equal(tbl.block.rows[1][0].type, 'rich_text');
+  assert.equal(tbl.block.rows[1][2].type, 'rich_text');
+  assert.equal(tbl.block.rows[2][0].type, 'raw_text');
+  assert.equal(tbl.block.column_settings[1].align, 'center');
+  assert.equal(buildTableBlock({ headers: [], rows: [['a']] }).error, 'INVALID_TABLE');
+  assert.equal(buildTableBlock({ headers: ['a', 'b'], rows: [['only-one']] }).error, 'INVALID_TABLE');
+  assert.equal(buildTableBlock({ headers: ['a'], rows: [['1']], align: ['justify'] }).error, 'INVALID_TABLE');
+
+  // 3) context: 转换 [label](url) 为 mrkdwn 链接并校验长度。
+  const ctx = buildContextBlock('数据源：[监控看板](https://example.com/dash) · 耗时 3s', { blockId: 'ctx_fixed' });
+  assert.equal(ctx.error, undefined);
+  assert.equal(ctx.block.type, 'context');
+  assert.equal(ctx.block.elements[0].text, '数据源：<https://example.com/dash|监控看板> · 耗时 3s');
+  assert.equal(buildContextBlock('').error, 'INVALID_CONTEXT');
+  assert.equal(buildContextBlock('x'.repeat(1001)).error, 'INVALID_CONTEXT');
+});
+
+test('reply-item, update, and tell-owner support --rich-text, --table-file, and --context together with secret scanning', async (t) => {
+  const f = fixture(t, {
+    bot: true,
+    ledger: { channelIdentity: 'bot' },
+    slack: (call) => {
+      if (call.method === 'conversations.info') return { ok: true, channel: { id: call.body.channel, is_channel: true, is_im: false, is_mpim: false } };
+      if (call.method === 'conversations.open') return { ok: true, channel: { id: 'DFAKEBOT01' } };
+      if (call.method === 'chat.update') return { ok: true, ts: call.body.ts, channel: call.body.channel };
+      if (call.method === 'chat.postMessage') return { ok: true, ts: '940.1', channel: call.body.channel };
+      return { ok: true };
+    },
+  });
+  f.withStore((store) => store.enrich(f.item.id, { requesterKind: 'member' }));
+
+  const tablePath = path.join(f.baseDir, 'table.json');
+  fs.writeFileSync(tablePath, JSON.stringify({
+    headers: ['模块', '结论'],
+    rows: [['[PR #7](https://example.com/pr/7)', '✅ 通过']],
+  }));
+  const buttonsPath = path.join(f.baseDir, 'buttons.json');
+  fs.writeFileSync(buttonsPath, JSON.stringify([{ text: '打开报告', url: 'https://example.com/report', style: 'primary' }]));
+
+  const rep = await f.cli(
+    'reply-item', String(f.item.id), '**把"受阻"记成"跳过"**（已证实）',
+    '--rich-text', '--table-file', tablePath, '--buttons-file', buttonsPath, '--context', '分支 main · 耗时 5s',
+  );
+  assert.equal(rep.code, 0);
+  assert.deepEqual([rep.output.rich_text, rep.output.table, rep.output.buttons, rep.output.context], [true, true, true, true]);
+  const posted = f.calls.filter((c) => c.method === 'chat.postMessage').at(-1);
+  assert.deepEqual(posted.body.blocks.map((b) => b.type), ['rich_text', 'table', 'actions', 'context']);
+
+  const told = await f.cli('tell-owner', '--topic', '🟢 日报', '--rich-text', '--table-file', tablePath, '--context', '过去 24h', '一切正常');
+  assert.equal(told.code, 0);
+  assert.deepEqual(f.calls.filter((c) => c.method === 'chat.postMessage').at(-1).body.blocks.map((b) => b.type), ['rich_text', 'table', 'context']);
+
+  const up = await f.cli('update', 'CFAKECHAN1', '940.1', '更新后正文', '--rich-text', '--table-file', tablePath, '--context', '已刷新');
+  assert.equal(up.code, 0);
+  assert.deepEqual(f.calls.filter((c) => c.method === 'chat.update').at(-1).body.blocks.map((b) => b.type), ['rich_text', 'table', 'context']);
+
+  assert.equal((await f.cli('reply-item', String(f.item.id), '测试', '--as-owner', '--rich-text')).output.error, 'RICH_TEXT_REQUIRES_BOT');
+  assert.equal((await f.cli('reply-item', String(f.item.id), '测试', '--as-owner', '--table-file', tablePath)).output.error, 'TABLE_REQUIRES_BOT');
+  assert.equal((await f.cli('reply-item', String(f.item.id), '测试', '--as-owner', '--context', 'meta')).output.error, 'CONTEXT_REQUIRES_BOT');
+
+  const fakeToken = ['xoxp', '111111111111', '222222222222', 'aaaaaaaaaaaaaaaaaaaaaaaa'].join('-');
+  const secretTable = path.join(f.baseDir, 'secret-table.json');
+  fs.writeFileSync(secretTable, JSON.stringify({ headers: ['k'], rows: [[fakeToken]] }));
+  assert.equal((await f.cli('reply-item', String(f.item.id), '正文', '--table-file', secretTable)).code, 2);
+  assert.equal((await f.cli('reply-item', String(f.item.id), '正文', '--context', `leak ${fakeToken}`)).code, 2);
 });
