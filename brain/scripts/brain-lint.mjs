@@ -3,9 +3,14 @@
 // 只证明结构；语义按 system/operations/verify.md 自审。
 import fs from 'node:fs'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import YAML from 'yaml'
 import { intents, loadInstance, root } from './brain-recall.mjs'
+
+export const hygieneLimits = { bulletChars: 300, sceneChars: 6000, noteChars: 8000, summaryChars: 100 }
+// 只量叙述本身：链接路径与 URL 是出处，不算膨胀
+export const narrative = (line) => line.replace(/\[\[[^\]]*\]\]/g, '').replace(/\]\([^)]*\)/g, ']').replace(/https?:\/\/\S+/g, '')
 
 const recallAbilities = ['temporal', 'multi'] // 回归用例的能力标签；不写即普通的"找到那一页"
 const datePattern = /^\d{4}-\d{2}-\d{2}$/
@@ -82,6 +87,67 @@ const nonEmptyString = (value) => typeof value === 'string' && value.trim().leng
 const isDate = (value) => typeof value === 'string' && datePattern.test(value)
 const stringArray = (value) => Array.isArray(value) && value.every(nonEmptyString)
 const wikilinks = (text) => [...text.matchAll(/\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g)].map((m) => m[1].trim())
+
+// 单一数据卫生定义源，供 brain-lint 脏文件提醒与 brain-health 报告共用
+export function checkUnitHygiene(kind, file, attributes, body) {
+  const warnings = []
+  const id = file.replace(/\.md$/, '')
+  const summaryLen = codePoints(attributes.summary)
+  if (summaryLen > hygieneLimits.summaryChars) {
+    warnings.push({ file, id, kind: 'long_summary', message: `summary ${summaryLen} 字（> ${hygieneLimits.summaryChars}）` })
+  }
+  if (kind === 'scenes') {
+    for (const line of body.split('\n')) {
+      if (!/^\s*[-*] /.test(line)) continue
+      const len = codePoints(narrative(line))
+      if (len > hygieneLimits.bulletChars) {
+        const preview = line.trim().slice(0, 36).replace(/\s+/g, ' ')
+        warnings.push({ file, id, kind: 'oversized_bullet', message: `bullet ${len} 字（> ${hygieneLimits.bulletChars}）：${preview}…` })
+      }
+    }
+    const bodyLen = codePoints(body)
+    if (attributes.budget_chars === undefined && bodyLen > hygieneLimits.sceneChars) {
+      warnings.push({ file, id, kind: 'oversized_scene', message: `现场正文 ${bodyLen} 字（> ${hygieneLimits.sceneChars}）` })
+    }
+    if (attributes.status !== 'ended' && !/^## 下一步/m.test(body) && !/^## 子现场/m.test(body)) {
+      warnings.push({ file, id, kind: 'open_without_next', message: '未结束现场缺少 ## 下一步' })
+    }
+  } else if (kind === 'notes') {
+    const bodyLen = codePoints(body)
+    if (attributes.budget_chars === undefined && bodyLen > hygieneLimits.noteChars) {
+      warnings.push({ file, id, kind: 'oversized_note', message: `经验正文 ${bodyLen} 字（> ${hygieneLimits.noteChars}）` })
+    }
+  }
+  return warnings
+}
+
+// 列出当前工作区未提交/新增的文件（相对 baseRoot 的路径），兼容独立仓库与 monorepo 子目录；非 git 仓库返回 null
+export function dirtyFiles(baseRoot = root) {
+  try {
+    const prefix = execFileSync('git', ['rev-parse', '--show-prefix'], {
+      cwd: baseRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    const out = execFileSync('git', ['status', '--porcelain', '-uall', '--', '.'], {
+      cwd: baseRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    const files = new Set()
+    for (const line of out.split('\n')) {
+      if (!line || line.length < 4) continue
+      let target = line.slice(3).trim()
+      if (target.includes(' -> ')) target = target.split(' -> ').at(-1)
+      if (target.startsWith('"') && target.endsWith('"')) target = target.slice(1, -1)
+      if (prefix && target.startsWith(prefix)) target = target.slice(prefix.length)
+      if (target) files.add(target)
+    }
+    return files
+  } catch {
+    return null
+  }
+}
 
 function checkUnit(kind, file, attributes, body, errors, exists, instance) {
   const scopes = new Set(instance.scopes)
@@ -160,6 +226,7 @@ function correctionErrors(file, corrections, baseRoot) {
 
 export function lintBrain(baseRoot = root) {
   const errors = []
+  const warnings = []
   const exists = (relativePath) => fs.existsSync(path.join(baseRoot, relativePath))
   let instance = loadInstance(baseRoot)
   if (exists('brain.yaml')) {
@@ -205,6 +272,7 @@ export function lintBrain(baseRoot = root) {
       }
       for (const field of parsed.truncated) errors.push(`${file}: ${field} is cut at " #" as a YAML comment; quote the whole value`)
       checkUnit(kind, file, parsed.attributes, parsed.body, errors, exists, instance)
+      warnings.push(...checkUnitHygiene(kind, file, parsed.attributes, parsed.body))
       units[kind].push({ file, ...parsed })
     }
   }
@@ -400,7 +468,7 @@ export function lintBrain(baseRoot = root) {
     if (/`(?:knowledge|projects)\/[a-z]/.test(text)) errors.push(`${file}: references a retired knowledge/ or projects/ path`)
   }
 
-  return { errors, units, recordFiles, recallCases }
+  return { errors, warnings, units, recordFiles, recallCases }
 }
 
 const isMain = process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(path.resolve(process.argv[1]))
@@ -415,5 +483,21 @@ if (isMain) {
     console.log(
       `Brain lint passed: ${self.length} self, ${scenes.length} scenes, ${notes.length} notes, ${result.recordFiles.length} source records, ${result.recallCases.length} recall cases`,
     )
+    if (result.warnings.length > 0) {
+      const showAll = process.argv.includes('--all-warnings')
+      const dirty = showAll ? null : dirtyFiles()
+      const touched = dirty ? result.warnings.filter((w) => dirty.has(w.file)) : []
+      const rest = dirty ? result.warnings.filter((w) => !dirty.has(w.file)) : result.warnings
+      if (touched.length > 0) {
+        console.warn(`⚠️ 数据卫生提醒（本次改动涉及 ${touched.length} 项，建议压缩后再提交）：`)
+        for (const w of touched) console.warn(`- ${w.file}: ${w.message}`)
+      }
+      if (showAll && rest.length > 0) {
+        console.warn(`⚠️ 全库数据卫生告警（${rest.length} 项）：`)
+        for (const w of rest) console.warn(`- ${w.file}: ${w.message}`)
+      } else if (rest.length > 0) {
+        console.warn(`（另有 ${rest.length} 项存量数据卫生告警，详见 npm run health 或 --all-warnings）`)
+      }
+    }
   }
 }

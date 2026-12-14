@@ -11,10 +11,6 @@ import { buildActiveView } from './brain-views.mjs'
 import { readAccuracyHistory } from './brain-accuracy.mjs'
 import { readQaHistory } from './brain-qa.mjs'
 
-const codePoints = (text) => Array.from(String(text ?? '')).length
-// 只量叙述本身：链接路径与 URL 是出处，不算膨胀
-const narrative = (line) => line.replace(/\[\[[^\]]*\]\]/g, '').replace(/\]\([^)]*\)/g, ']').replace(/https?:\/\/\S+/g, '')
-
 export function evaluateRecall(baseRoot = root) {
   const { cases } = YAML.parse(fs.readFileSync(path.join(baseRoot, 'system/checks/recall.yaml'), 'utf8'))
   const graph = loadGraph(baseRoot)
@@ -108,13 +104,9 @@ export function collectHealth(baseRoot = root) {
   const scenes = [...graph.nodes.values()].filter((n) => n.kind === 'scenes')
   const open = scenes.filter((s) => s.meta.status !== 'ended')
   const units = [...graph.nodes.values()].filter((n) => n.kind !== 'sources')
-  // 叙述膨胀只在现场里检查：自我模型与经验有各自的预算与结构
-  const bullets = scenes.flatMap((n) =>
-    n.body
-      .split('\n')
-      .filter((line) => /^\s*[-*] /.test(line) && codePoints(narrative(line)) > 300)
-      .map(() => n.id),
-  )
+  // 数据卫生复用 brain-lint.mjs 的单一定义源（checkUnitHygiene）
+  const hygieneByKind = (kind) => lint.warnings.filter((w) => w.kind === kind).map((w) => w.id)
+  const bullets = hygieneByKind('oversized_bullet')
   const boot = units
     .filter((n) => n.kind === 'self' && n.meta.always === true)
     .reduce((sum, n) => sum + Buffer.byteLength(n.body), 0)
@@ -143,11 +135,10 @@ export function collectHealth(baseRoot = root) {
   const offenders = (ids) => [...new Set(ids)].slice(0, 6).join('、')
 
   const overdue = open.filter((s) => s.meta.due_at && new Date(`${s.meta.due_at}T00:00:00Z`) < now)
-  const oversized = scenes.filter((s) => s.meta.budget_chars === undefined && codePoints(s.body) > 6000)
-  // 经验页没有现场那样的覆盖更新压力，容易只增不减；手册类长页显式声明 budget_chars
-  const oversizedNotes = units.filter((n) => n.kind === 'notes' && n.meta.budget_chars === undefined && codePoints(n.body) > 8000)
-  const withoutNext = open.filter((s) => !/^## 下一步/m.test(s.body) && !/^## 子现场/m.test(s.body))
-  const longSummaries = units.filter((n) => codePoints(n.meta.summary) > 100)
+  const oversized = hygieneByKind('oversized_scene')
+  const oversizedNotes = hygieneByKind('oversized_note')
+  const withoutNext = hygieneByKind('open_without_next')
+  const longSummaries = hygieneByKind('long_summary')
   // 休眠现场已核对过、等的是别人：不计入过期比例的分子与分母，数量单独列出
   const dormant = open.filter((s) => s.meta.status === 'dormant')
   const live = open.filter((s) => s.meta.status !== 'dormant')
@@ -234,10 +225,10 @@ export function collectHealth(baseRoot = root) {
       title: '数据卫生',
       items: [
         metric('oversized_bullets', '超长 bullet（>300 字）', bullets.length, { detail: offenders(bullets) }),
-        metric('oversized_scenes', '超长现场（>6000 字）', oversized.length, { detail: offenders(oversized.map((s) => s.id)) }),
-        metric('oversized_notes', '超长经验（>8000 字）', oversizedNotes.length, { detail: offenders(oversizedNotes.map((n) => n.id)) }),
-        metric('open_without_next', '未结束却无下一步', withoutNext.length, { detail: offenders(withoutNext.map((s) => s.id)) }),
-        metric('long_summaries', '超长 summary（>100 字）', longSummaries.length, { detail: offenders(longSummaries.map((n) => n.id)) }),
+        metric('oversized_scenes', '超长现场（>6000 字）', oversized.length, { detail: offenders(oversized) }),
+        metric('oversized_notes', '超长经验（>8000 字）', oversizedNotes.length, { detail: offenders(oversizedNotes) }),
+        metric('open_without_next', '未结束却无下一步', withoutNext.length, { detail: offenders(withoutNext) }),
+        metric('long_summaries', '超长 summary（>100 字）', longSummaries.length, { detail: offenders(longSummaries) }),
       ],
     },
   ]

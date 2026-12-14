@@ -1098,3 +1098,24 @@ test('empty and warming-up brains skip hard recall gates until min_cases while k
     fs.rmSync(warmupDir, { recursive: true, force: true })
   }
 })
+
+test('lintBrain reports data-hygiene warnings via shared rules without turning them into hard errors', () => {
+  const longBullet = `- ${'叙述'.repeat(160)}`
+  const urlOnlyLongBullet = `- 短叙述 [出处](https://example.com/${'a'.repeat(400)})`
+  const longBody = `# Long\n\n## 现状\n\n${longBullet}\n${urlOnlyLongBullet}\n\n${'正文'.repeat(3100)}\n\n## 下一步\n\n- 压缩\n\n## 出处\n\n- [[sources/personal/conversations/records/r1]]\n`
+  const dir = fixture({
+    'scenes/bloated.md': scene({ summary: '超长摘要'.repeat(30), status: 'active' }, longBody),
+    'notes/bloated-note.md': scene({ summary: '经验', when: '测试时' }, `# Note\n\n${'内容'.repeat(4100)}\n`),
+    'notes/budgeted-note.md': scene({ summary: '手册', when: '测试时', budget_chars: 10000 }, `# Manual\n\n${'内容'.repeat(4100)}\n`),
+  })
+  try {
+    const res = lintBrain(dir)
+    assert.deepEqual(res.errors, [])
+    const kinds = res.warnings.filter((w) => w.file === 'scenes/bloated.md').map((w) => w.kind)
+    assert.deepEqual(kinds.sort(), ['long_summary', 'oversized_bullet', 'oversized_scene'])
+    assert.equal(res.warnings.filter((w) => w.file === 'notes/bloated-note.md').length, 1)
+    assert.equal(res.warnings.filter((w) => w.file === 'notes/budgeted-note.md').length, 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

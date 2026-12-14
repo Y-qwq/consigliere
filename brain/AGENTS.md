@@ -42,7 +42,7 @@ Brain root 是当前所在的 Brain checkout（本机默认 `~/Brain`；在独�
 | `sources/` | 出处：`records/` 为导航记录，`artifacts/` 为静态原文 | 按 Ingest 新增 |
 | `aliases.yaml` | 同义词组，用于 recall 线索展开 | 按 Consolidate 自主维护 |
 | `views/` | 生成的全局视图 | 由 `scripts/brain-views.mjs` 按需生成，不入库 |
-| `changes/` | Daily 的记忆变化摘要 | 按 Maintain 每日一文件 |
+| `changes/` | Daily 的记忆变化摘要（仅作历史增量索引，不作当前状态或待办依据；判断现状以 `scenes/` 原页与外部 authority 为准） | 按 Maintain 每日一文件 |
 | `state/` | automation 运行游标与 retry 调度，不含来源正文 | 对应 automation 在 commit 与 push 成功后推进 |
 | `system/` | contracts、operations、templates、验收阈值与 recall 回归用例 | 自主维护、事后报告；阈值与检查的放宽见 Ownership |
 | `scripts/` · `package.json` · `package-lock.json` | recall、views、lint、tests 与锁定依赖 | 机制改进自主、事后报告；依赖与检查的放宽见 Ownership |
