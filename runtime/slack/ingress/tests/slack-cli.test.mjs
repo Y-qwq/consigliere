@@ -10,7 +10,7 @@ const payloadDir = path.join(here, '..', 'payload');
 const { runCli, findSecret } = await import(pathToFileURL(path.join(payloadDir, 'slack-cli.mjs')));
 const { openItems } = await import(pathToFileURL(path.join(payloadDir, 'items.mjs')));
 const { runItemCommand } = await import(pathToFileURL(path.join(payloadDir, 'item-cli.mjs')));
-const { buildPlanBlock, buildContainerBlocks } = await import(pathToFileURL(path.join(payloadDir, 'owner-channel.mjs')));
+const { buildPlanBlock, buildContainerBlocks, buildLinkButtonsBlock } = await import(pathToFileURL(path.join(payloadDir, 'owner-channel.mjs')));
 
 const SIG_AUTOPILOT = "✦ Owner's Siri · AI Autopilot";
 const SIG_TRIGGERED = "✦ Owner's Siri · Triggered by Owner";
@@ -1610,4 +1610,100 @@ test('reply-item, update, and tell-owner support --container-file on bot message
   const blockedUpdate = await f.cli('update', 'CFAKECHAN1', '920.1', '--container-file', secretContainer);
   assert.equal(blockedUpdate.code, 2);
   assert.equal(blockedUpdate.output.error, 'SECRET_PATTERN');
+});
+
+test('buildLinkButtonsBlock validates URL link buttons and extracts text for secret scanning', () => {
+  const valid = buildLinkButtonsBlock([
+    { text: '打开验收报告', url: 'https://example.com/report/1', style: 'primary' },
+    { text: '查看 Issue', url: 'https://example.com/issue/42' },
+  ], { blockId: 'links_fixed' });
+  assert.equal(valid.error, undefined);
+  assert.equal(valid.block.type, 'actions');
+  assert.equal(valid.block.block_id, 'links_fixed');
+  assert.equal(valid.block.elements.length, 2);
+  assert.deepEqual(valid.block.elements[0], {
+    type: 'button',
+    action_id: 'link_0',
+    text: { type: 'plain_text', text: '打开验收报告', emoji: true },
+    url: 'https://example.com/report/1',
+    style: 'primary',
+  });
+  assert.equal(valid.block.elements[1].style, undefined);
+  assert.match(valid.textForSecretScan, /打开验收报告.*https:\/\/example\.com\/report\/1.*查看 Issue/s);
+
+  // 支持 { buttons: [...] } 包裹格式。
+  const wrapped = buildLinkButtonsBlock({ buttons: [{ text: 'Preview', url: 'http://example.com/preview' }] });
+  assert.equal(wrapped.error, undefined);
+
+  // 拒绝空数组、超 5 个、非法协议、非法 style、超长文案。
+  assert.equal(buildLinkButtonsBlock([]).error, 'INVALID_BUTTONS');
+  assert.equal(buildLinkButtonsBlock(Array.from({ length: 6 }, (_, i) => ({ text: `b${i}`, url: 'https://example.com' }))).error, 'INVALID_BUTTONS');
+  assert.equal(buildLinkButtonsBlock([{ text: 'bad', url: 'javascript:alert(1)' }]).error, 'INVALID_BUTTONS');
+  assert.equal(buildLinkButtonsBlock([{ text: 'bad', url: 'https://example.com', style: 'secondary' }]).error, 'INVALID_BUTTONS');
+  assert.equal(buildLinkButtonsBlock([{ text: 'x'.repeat(76), url: 'https://example.com' }]).error, 'INVALID_BUTTONS');
+});
+
+test('reply-item, update, and tell-owner support --buttons-file with secret scanning and bot-only enforcement', async (t) => {
+  const f = fixture(t, {
+    bot: true,
+    ledger: { channelIdentity: 'bot' },
+    slack: (call) => {
+      if (call.method === 'conversations.info') return { ok: true, channel: { id: call.body.channel, is_channel: true, is_im: false, is_mpim: false } };
+      if (call.method === 'conversations.open') return { ok: true, channel: { id: 'DFAKEBOT01' } };
+      if (call.method === 'chat.update') return { ok: true, ts: call.body.ts, channel: call.body.channel };
+      if (call.method === 'chat.postMessage') return { ok: true, ts: '930.1', channel: call.body.channel };
+      return { ok: true };
+    },
+  });
+  f.withStore((store) => store.enrich(f.item.id, { requesterKind: 'member' }));
+
+  const buttonsPath = path.join(f.baseDir, 'buttons.json');
+  fs.writeFileSync(buttonsPath, JSON.stringify([
+    { text: '打开验收报告', url: 'https://example.com/report/99', style: 'primary' },
+    { text: '查看 PR', url: 'https://example.com/pr/99' },
+  ]));
+  const containerPath = path.join(f.baseDir, 'container.json');
+  fs.writeFileSync(containerPath, JSON.stringify({ title: '详情', items: ['检查项通过'] }));
+
+  // 1) reply-item 支持与正文、--container-file 组合，actions 按钮排在底部。
+  const rep = await f.cli('reply-item', String(f.item.id), '验收通过', '--container-file', containerPath, '--buttons-file', buttonsPath);
+  assert.equal(rep.code, 0);
+  assert.equal(rep.output.buttons, true);
+  const posted = f.calls.filter((c) => c.method === 'chat.postMessage').at(-1);
+  assert.deepEqual(posted.body.blocks.map((b) => b.type), ['markdown', 'container', 'actions']);
+  assert.equal(posted.body.blocks[2].elements[0].style, 'primary');
+
+  // 2) update 支持刷新 --buttons-file。
+  const up = await f.cli('update', 'CFAKECHAN1', '930.1', '已更新报告', '--buttons-file', buttonsPath);
+  assert.equal(up.code, 0);
+  assert.equal(up.output.buttons, true);
+  const updated = f.calls.filter((c) => c.method === 'chat.update').at(-1);
+  assert.deepEqual(updated.body.blocks.map((b) => b.type), ['markdown', 'actions']);
+
+  // 3) reply-item --to-owner 与 tell-owner 支持 --buttons-file。
+  const toOwnerRes = await f.cli('reply-item', String(f.item.id), '简短结论', '--to-owner', '--buttons-file', buttonsPath);
+  assert.equal(toOwnerRes.code, 0);
+  assert.equal(toOwnerRes.output.buttons, true);
+  const privatePost = f.calls.filter((c) => c.method === 'chat.postMessage').at(-1);
+  assert.equal(privatePost.body.channel, 'DFAKEBOT01');
+  assert.deepEqual(privatePost.body.blocks.map((b) => b.type), ['markdown', 'actions']);
+
+  const told = await f.cli('tell-owner', '--topic', '🟢 验收完成', '--buttons-file', buttonsPath, '报告已就绪');
+  assert.equal(told.code, 0);
+  assert.equal(told.output.buttons, true);
+  const tellPost = f.calls.filter((c) => c.method === 'chat.postMessage').at(-1);
+  assert.deepEqual(tellPost.body.blocks.map((b) => b.type), ['markdown', 'actions']);
+
+  // 4) --as-owner 拒绝 --buttons-file。
+  const asOwnerRes = await f.cli('reply-item', String(f.item.id), '测试', '--as-owner', '--buttons-file', buttonsPath);
+  assert.equal(asOwnerRes.code, 1);
+  assert.equal(asOwnerRes.output.error, 'BUTTONS_REQUIRES_BOT');
+
+  // 5) 按钮 URL 含疑似密钥会被出站扫描拦截。
+  const fakeToken = ['xoxp', '111111111111', '222222222222', 'aaaaaaaaaaaaaaaaaaaaaaaa'].join('-');
+  const secretButtons = path.join(f.baseDir, 'secret-buttons.json');
+  fs.writeFileSync(secretButtons, JSON.stringify([{ text: '打开', url: `https://example.com/?t=${fakeToken}` }]));
+  assert.equal((await f.cli('reply-item', String(f.item.id), '安全正文', '--buttons-file', secretButtons)).code, 2);
+  assert.equal((await f.cli('tell-owner', '--topic', '报告', '--buttons-file', secretButtons, '安全正文')).code, 2);
+  assert.equal((await f.cli('update', 'CFAKECHAN1', '930.1', '--buttons-file', secretButtons)).code, 2);
 });

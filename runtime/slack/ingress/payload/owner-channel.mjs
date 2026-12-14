@@ -403,6 +403,70 @@ export function buildContainerBlocks(input, { blockIdPrefix = null } = {}) {
   };
 }
 
+const LINK_BUTTON_MAX = 5;
+const LINK_BUTTON_TEXT_MAX = 75;
+const LINK_BUTTON_URL_MAX = 3000;
+const LINK_BUTTON_STYLES = new Set(['primary', 'danger']);
+
+// 构造 Slack 原生 `actions` 块里的纯外链 URL 按钮（1..5 个，用于报告、预览、Jira、PR 等关键入口）。
+// 仅允许 http/https URL，并汇总全部文本与 URL 供出站密钥扫描。
+export function buildLinkButtonsBlock(input, { blockId = null } = {}) {
+  const rawList = Array.isArray(input) ? input : (input && typeof input === 'object' && Array.isArray(input.buttons) ? input.buttons : null);
+  if (!rawList || rawList.length === 0 || rawList.length > LINK_BUTTON_MAX) {
+    return { error: 'INVALID_BUTTONS', detail: `buttons input must be an array (or { buttons: [...] }) of 1..${LINK_BUTTON_MAX} items` };
+  }
+  const elements = [];
+  const scanParts = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const raw = rawList[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { error: 'INVALID_BUTTONS', detail: `buttons[${i}] must be a JSON object` };
+    }
+    const label = typeof raw.text === 'string' ? raw.text.trim() : '';
+    if (!label || label.length > LINK_BUTTON_TEXT_MAX) {
+      return { error: 'INVALID_BUTTONS', detail: `buttons[${i}].text must be a non-empty string (<= ${LINK_BUTTON_TEXT_MAX} chars)` };
+    }
+    const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+    if (!url || url.length > LINK_BUTTON_URL_MAX) {
+      return { error: 'INVALID_BUTTONS', detail: `buttons[${i}].url must be a non-empty http(s) URL (<= ${LINK_BUTTON_URL_MAX} chars)` };
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      return { error: 'INVALID_BUTTONS', detail: `buttons[${i}].url is not a valid URL` };
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return { error: 'INVALID_BUTTONS', detail: `buttons[${i}].url must use http or https` };
+    }
+    let style = null;
+    if (raw.style !== undefined && raw.style !== null) {
+      if (typeof raw.style !== 'string' || !LINK_BUTTON_STYLES.has(raw.style)) {
+        return { error: 'INVALID_BUTTONS', detail: `buttons[${i}].style must be 'primary' or 'danger'` };
+      }
+      style = raw.style;
+    }
+    scanParts.push(label, url);
+    elements.push({
+      type: 'button',
+      action_id: `link_${i}`,
+      text: { type: 'plain_text', text: label, emoji: true },
+      url,
+      ...(style ? { style } : {}),
+    });
+  }
+  const block = {
+    type: 'actions',
+    block_id: blockId || `links_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    elements,
+  };
+  return {
+    block,
+    firstText: elements[0].text.text,
+    textForSecretScan: `${scanParts.join('\n')}\n${JSON.stringify(block)}`,
+  };
+}
+
 export function guardActionBlocks(requestId, text) {
   return [
     { type: 'markdown', text: fitMarkdown(text) },

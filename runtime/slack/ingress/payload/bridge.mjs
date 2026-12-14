@@ -650,6 +650,8 @@ async function handleInteractive(payload) {
   const action = Array.isArray(payload.actions) ? payload.actions[0] : null;
   if (!action?.action_id) return;
   const actionId = action.action_id;
+  // 纯外链 URL 按钮由 Slack 客户端直接打开浏览器，不走后端交互处理。
+  if (action.url && actionId.startsWith('link_')) return;
   const value = String(action.value || '');
 
   // 受保护规则修改申请的按钮：复用 guard().decide，和在 thread 里回复"批准"/"拒绝"一致。
