@@ -4,9 +4,22 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { daysSince, defaults, isStale, lastEvidence, loadGraph, loadInstance, root, today } from './brain-recall.mjs'
+import { daysSince, defaults, isStale, lastEvidence, loadGraph, loadInstance, readRecallLog, recallLogPath, root, today } from './brain-recall.mjs'
 
 const notesDue = 3 // 视图里列出的最久没复查的经验条数；Daily 每次从中核对（见 maintain.md）
+const recallWindowDays = 30 // 统计经验页被想起频次的滚动窗口
+const neverReviewedAgeDays = 90 // 从未复查过的经验页按 90 天计，保证默认优先于近期已复查页
+
+// 统计近 N 天 recall 日志里各记忆页进入前 5 的次数；用于把高频经验页排到复查前列
+export function recentRecallHits(days = recallWindowDays, logFile = recallLogPath(), now = today()) {
+  const hits = new Map()
+  const since = new Date(now.getTime() - days * 86_400_000).toISOString()
+  for (const entry of readRecallLog({ since, file: logFile })) {
+    if (entry.action === 'index' || !Array.isArray(entry.top)) continue
+    for (const id of entry.top.slice(0, 5)) hits.set(id, (hits.get(id) ?? 0) + 1)
+  }
+  return hits
+}
 
 const parentId = (node) => String(node.meta.parent ?? '').match(/\[\[([^\]|#]+)/)?.[1]?.trim() ?? ''
 
@@ -18,7 +31,7 @@ function lastRunDate(baseRoot) {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value) ? new Date(`${value.slice(0, 10)}T00:00:00Z`) : null
 }
 
-export function buildActiveView(baseRoot = root) {
+export function buildActiveView(baseRoot = root, { logFile } = {}) {
   const graph = loadGraph(baseRoot)
   const instance = loadInstance(baseRoot)
   const ownerLabel = `需要 ${instance.owner.name}`
@@ -87,12 +100,27 @@ export function buildActiveView(baseRoot = root) {
     const item = (scene) => `- [[${scene.id}]]（证据 ${lastEvidence(scene, graph) || '未知'}）`
     lines.push('## 休眠', '', ...dormant.map(item), '')
   }
-  // 经验复查：经验页没有过期标记，Daily 每次从最久没复查的开始轮流核对；只列最前面几条，没复查过的排最前
+  // 经验复查：结合近 30 天 recall 频次与距上次复查天数加权，高频且久未复查的经验优先；无日志时退化为未复查优先 + 日期最旧
   const reviewed = (note) => (/^\d{4}-\d{2}-\d{2}/.test(String(note.meta.reviewed_at ?? '')) ? String(note.meta.reviewed_at).slice(0, 10) : '')
   const notes = [...graph.nodes.values()].filter((node) => node.kind === 'notes')
-  const due = [...notes].sort((a, b) => reviewed(a).localeCompare(reviewed(b)) || a.id.localeCompare(b.id)).slice(0, notesDue)
+  const effectiveLogFile = logFile ?? (path.resolve(baseRoot) === path.resolve(root) || process.env.BRAIN_RECALL_LOG ? recallLogPath() : null)
+  const recallHits = effectiveLogFile ? recentRecallHits(recallWindowDays, effectiveLogFile) : new Map()
+  const reviewPriority = (note) => {
+    const rev = reviewed(note)
+    const age = rev ? Math.max(0, daysSince(rev) ?? 0) : neverReviewedAgeDays
+    const hits = recallHits.get(note.id) ?? 0
+    return age * (1 + Math.log2(1 + hits))
+  }
+  const due = [...notes]
+    .sort((a, b) => reviewPriority(b) - reviewPriority(a) || reviewed(a).localeCompare(reviewed(b)) || a.id.localeCompare(b.id))
+    .slice(0, notesDue)
   if (due.length > 0) {
-    lines.push('## 经验复查', '', ...due.map((note) => `- [[${note.id}]]（${reviewed(note) ? `上次复查 ${reviewed(note)}` : '未复查过'}）`), '')
+    const formatDue = (note) => {
+      const status = reviewed(note) ? `上次复查 ${reviewed(note)}` : '未复查过'
+      const hits = recallHits.get(note.id) ?? 0
+      return `- [[${note.id}]]（${hits > 0 ? `${status} · 近 ${recallWindowDays} 天想起 ${hits} 次` : status}）`
+    }
+    lines.push('## 经验复查', '', ...due.map(formatDue), '')
   }
   const neverReviewed = notes.filter((note) => !reviewed(note)).length
   return { text: `${lines.join('\n').trimEnd()}\n`, active, stale, newlyStale: newlyStale.length, needsOwner: needsOwner.length, ownerName: instance.owner.name, dormant: dormant.length, notes: notes.length, neverReviewed }

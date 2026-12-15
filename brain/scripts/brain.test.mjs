@@ -522,6 +522,34 @@ test('the view lists the notes reviewed longest ago, never-reviewed first, and l
   assert.ok(lintErrors({ 'notes/bad.md': note('上周') }).some((e) => /notes\/bad\.md: reviewed_at must be YYYY-MM-DD/.test(e)))
 })
 
+test('the view prioritizes frequently recalled notes for review while keeping recently reviewed ones behind', () => {
+  const note = (reviewed_at) => scene({ summary: '一条经验', when: '用到时', ...(reviewed_at ? { reviewed_at } : {}) }, '# 经验\n\n内容。\n')
+  const todayIso = new Date().toISOString()
+  const recentDate = todayIso.slice(0, 10)
+  const dir = fixture({
+    'notes/a-cold-never.md': note(),
+    'notes/z-hot-never.md': note(),
+    'notes/hot-fresh.md': note(recentDate),
+    'notes/hot-old.md': note('2026-10-01'),
+  })
+  const logFile = path.join(dir, 'recall-log.jsonl')
+  const rows = [
+    ...Array.from({ length: 6 }, () => ({ ts: todayIso, top: ['notes/z-hot-never', 'notes/hot-fresh', 'notes/hot-old'] })),
+  ]
+  fs.writeFileSync(logFile, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`)
+  try {
+    const view = buildActiveView(dir, { logFile })
+    const section = view.text.split('## 经验复查\n\n')[1]
+    assert.ok(section, 'should render review section')
+    const items = section.trim().split('\n')
+    assert.match(items[0], /^\- \[\[notes\/z-hot-never\]\]（未复查过 · 近 30 天想起 6 次）$/)
+    assert.match(items[1], /^\- \[\[notes\/hot-old\]\]（上次复查 2026-10-01 · 近 30 天想起 6 次）$/)
+    assert.ok(!items.some((line) => line.includes('notes/hot-fresh')), 'recently reviewed note should not jump the queue')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('status accuracy reads what a scene says about each PR and compares it with GitHub', () => {
   const pr = (repo, n) => `[${repo}#${n}](https://github.com/Org/${repo}/pull/${n})`
   const body = [
