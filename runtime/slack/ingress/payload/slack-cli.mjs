@@ -13,6 +13,10 @@ const USAGE = `Usage: node slack-cli.mjs <command>
                                      --as-owner: as the owner this once, only when the owner said so
                                      --to-owner: not in the thread; the bot sends it to the owner in the bot's DM, when the owner asked for it privately;
                                                  bodies over 300 chars or 5 lines require --summary (posts summary at top level and full content in thread)
+  send-item <item-id> (--to-user <U…> | --to-channel <C…|G…> [--thread-ts <ts>]) [text...] [--image <path>]... [--rich-text] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [--as-owner]
+                                     send a cross-target message tied to an owner-initiated (self) or approved ledger item;
+                                     --to-user: internal workspace member only, sent in 1:1 DM as owner (signed);
+                                     --to-channel: internal channel only, sent as bot when ledger.channelIdentity is "bot" (or owner with --as-owner)
   plan-item <item-id> (--plan-file <json> [--text <summary>] | --clear)
                                      set or clear a live native Slack plan progress block on the item's Bot DM head card (or Bot DM thread with an optional Markdown summary line) in place
   thread-item <item-id>              read the conversation a ledger item belongs to
@@ -309,6 +313,62 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   // bot 进不去的私有频道：不偷偷换回 Owner 的身份，报给助理去问 Owner。
   const botRefused = (error) => (['not_in_channel', 'channel_not_found'].includes(error) ? 'BOT_NOT_IN_CHANNEL' : error);
 
+  const USER_ID_RE = /^[UW][A-Z0-9]{8,}$/;
+  const CHANNEL_ID_RE = /^[CG][A-Z0-9]{8,}$/;
+
+  // 核实跨目标发私聊的接收方是同 workspace 内部人类成员，拒绝外部/访客/Bot/自己。
+  async function verifyTargetUser(store, userId) {
+    if (!USER_ID_RE.test(userId)) return { error: 'INVALID_TARGET' };
+    if (OWNER_USER_ID && userId === OWNER_USER_ID) return { error: 'USE_TO_OWNER' };
+    if (OWNER.assistantBotUserId && userId === OWNER.assistantBotUserId) return { error: 'TARGET_NOT_MEMBER' };
+    let ownerTeamId = store.getMeta('owner_team_id');
+    if (!ownerTeamId && OWNER_USER_ID) {
+      const ownerInfo = await slackRead('users.info', { user: OWNER_USER_ID });
+      if (ownerInfo.ok && ownerInfo.user?.team_id) {
+        ownerTeamId = ownerInfo.user.team_id;
+        store.setMeta('owner_team_id', ownerTeamId);
+      }
+    }
+    const res = await slackRead('users.info', { user: userId });
+    if (!res.ok || !res.user) {
+      return { error: res.error === 'user_not_found' ? 'TARGET_USER_NOT_FOUND' : 'TARGET_VERIFY_FAILED' };
+    }
+    const u = res.user;
+    if (u.deleted || u.is_bot || u.is_app_user || u.id === 'USLACKBOT'
+      || u.is_stranger || u.is_external || u.is_restricted || u.is_ultra_restricted) {
+      return { error: 'TARGET_NOT_MEMBER' };
+    }
+    if (!ownerTeamId) return { error: 'TARGET_VERIFY_FAILED' };
+    if (!u.team_id || u.team_id !== ownerTeamId) {
+      return { error: 'TARGET_NOT_MEMBER' };
+    }
+    return { ok: true, user: u };
+  }
+
+  // 核实跨目标发频道不是私聊、归档频道或外部 Slack Connect 共享频道，并决定发言身份。
+  async function verifyTargetChannel(channelId, asOwner = false) {
+    if (!CHANNEL_ID_RE.test(channelId)) return { error: 'INVALID_TARGET' };
+    const wantBot = !asOwner && ledgerConfig.channelIdentity === 'bot';
+    if (wantBot && !BOT_TOKEN) return { error: 'BOT_UNAVAILABLE' };
+    const byBot = BOT_TOKEN ? await slackRead('conversations.info', { channel: channelId }, BOT_TOKEN) : null;
+    const byOwner = (!byBot?.ok || !byBot.channel) ? await slackRead('conversations.info', { channel: channelId }) : null;
+    const ch = (byBot?.ok && byBot.channel) || (byOwner?.ok && byOwner.channel) || null;
+    if (!ch) {
+      if (wantBot && ['not_in_channel', 'channel_not_found'].includes(byBot?.error) && byOwner?.error !== 'channel_not_found') {
+        return { error: 'BOT_NOT_IN_CHANNEL' };
+      }
+      if (byOwner?.error === 'channel_not_found' || byBot?.error === 'channel_not_found') {
+        return { error: 'CHANNEL_NOT_FOUND' };
+      }
+      return { error: 'CHANNEL_VERIFY_FAILED' };
+    }
+    if (ch.is_im || ch.is_mpim) return { error: 'INVALID_TARGET' };
+    if (ch.is_ext_shared || ch.is_pending_ext_shared) return { error: 'TARGET_EXTERNAL_CHANNEL' };
+    if (ch.is_archived) return { error: 'CHANNEL_ARCHIVED' };
+    if (wantBot && ch.is_private && !byBot?.ok) return { error: 'BOT_NOT_IN_CHANNEL' };
+    return { ok: true, speaker: wantBot ? 'bot' : 'owner', channelInfo: ch };
+  }
+
   // 先把图片传到 Slack，此时还不出现在任何对话里；上传前先全量扫描所有文件名，命中密钥则一张都不上传。
   async function stageImages(images, token) {
     for (const image of images) {
@@ -332,7 +392,10 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt) await new Promise((resolve) => setTimeout(resolve, 800));
       try {
-        const res = await slackRead('conversations.replies', { channel, ts: threadTs, oldest: String(Math.floor(now() / 1000) - 300), limit: '50' });
+        const oldest = String(Math.floor(now() / 1000) - 300);
+        const res = threadTs
+          ? await slackRead('conversations.replies', { channel, ts: threadTs, oldest, limit: '50' })
+          : await slackRead('conversations.history', { channel, oldest, limit: '20' });
         const hit = (res.messages || []).find((m) => (m.files || []).some((file) => file.id === fileId));
         if (hit) return hit.ts;
       } catch {}
@@ -598,6 +661,190 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       const open = store.stillOpen(item);
       return { code: 0, output: {
         ok: true, ts, channel, item_id: item.id, as: usingOwner ? 'owner' : 'bot', ...(images ? { images } : {}), ...(richText ? { rich_text: true } : {}), ...(planData ? { plan: true } : {}), ...(tableData ? { table: true } : {}), ...(containerData ? { container: true } : {}), ...(buttonsData ? { buttons: true } : {}), ...(contextData ? { context: true } : {}),
+        still_open: { conversation: open.conversation.map((i) => i.id), batch: open.batch.map((i) => i.id) },
+      } };
+    });
+  }
+
+  // 跨目标发给其他内部同事（1:1 私聊）或内部频道：硬校验必须由 Owner 自己发起（self）或已批准（approved_at），
+  // 并验证接收方是同 workspace 内部成员 / 非外部共享频道，照常走密钥扫描与双签名。
+  if (action === 'send-item') {
+    const [id, ...rest] = args;
+    const textParts = [], imagePaths = [];
+    let toUser = null, toChannel = null, threadTs = null, asOwner = false, richText = false, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--as-owner') asOwner = true;
+      else if (rest[i] === '--rich-text') richText = true;
+      else if (rest[i] === '--to-user') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        toUser = rest[++i];
+      } else if (rest[i] === '--to-channel') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        toChannel = rest[++i];
+      } else if (rest[i] === '--thread-ts') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        threadTs = rest[++i];
+      } else if (rest[i] === '--table-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        tableFile = rest[++i];
+      } else if (rest[i] === '--container-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        containerFile = rest[++i];
+      } else if (rest[i] === '--buttons-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        buttonsFile = rest[++i];
+      } else if (rest[i] === '--context') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        contextText = rest[++i];
+      } else if (rest[i] !== '--image') textParts.push(rest[i]);
+      else if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+      else imagePaths.push(rest[++i]);
+    }
+    const cleanThreadTs = threadTs !== null ? threadTs.trim() : null;
+    if (!id || Boolean(toUser) === Boolean(toChannel) || (cleanThreadTs !== null && (!toChannel || !cleanThreadTs || cleanThreadTs === '-'))) {
+      return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    }
+    const tableData = tableFile ? readTableFile(tableFile) : null;
+    if (tableData?.error) return { code: 1, output: { ok: false, ...tableData } };
+    const containerData = containerFile ? readContainerFile(containerFile) : null;
+    if (containerData?.error) return { code: 1, output: { ok: false, ...containerData } };
+    const buttonsData = buttonsFile ? readButtonsFile(buttonsFile) : null;
+    if (buttonsData?.error) return { code: 1, output: { ok: false, ...buttonsData } };
+    const contextData = contextText !== null ? buildContextBlock(contextText) : null;
+    if (contextData?.error) return { code: 1, output: { ok: false, ...contextData } };
+    const body = stripSignature(textParts.join(' '), OWNER);
+    if (!body && !tableData && !containerData && !buttonsData && !contextData && !imagePaths.length) {
+      return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    }
+    return withItem(id, async (store, item) => {
+      if (item.status === 'done' || item.status === 'stopped') {
+        return { code: 1, output: { ok: false, error: 'ITEM_CLOSED', item_id: item.id } };
+      }
+      if (item.status === 'awaiting_approval' || (item.status === 'awaiting_owner' && item.approved_at == null)) {
+        return { code: 1, output: { ok: false, error: 'NOT_APPROVED', item_id: item.id } };
+      }
+      if (item.entry !== 'self' && item.approved_at == null) {
+        return { code: 1, output: { ok: false, error: 'OWNER_AUTH_REQUIRED', item_id: item.id } };
+      }
+      if (body.length > MARKDOWN_LIMIT - 200) {
+        return { code: 1, output: { ok: false, error: 'BODY_TOO_LONG', limit: MARKDOWN_LIMIT - 200, item_id: item.id } };
+      }
+      const read = readImages(imagePaths);
+      if (read.error) return { code: 1, output: { ok: false, ...read, item_id: item.id } };
+      const scanText = [body, tableData?.textForSecretScan, containerData?.textForSecretScan, buttonsData?.textForSecretScan, contextData?.textForSecretScan].filter(Boolean).join('\n');
+      const rule = findSecret(scanText);
+      const owner = ownerFor(store);
+      if (rule) {
+        const config = readLedgerConfig(CONFIG_FILE);
+        const handed = store.handToOwner(item.id, `reply withheld: ${rule}`, addWorkMinutes(now(), config.remindAfterMinutes, config.workHours));
+        const sent = await owner.notifyItem(handed, 'withheld');
+        const notice = noticeOf(sent);
+        await owner.refreshHead(handed, { skipTs: sent.ts ?? null });
+        return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule, item_id: item.id, handed_to_owner: true, notice } };
+      }
+
+      let targetChannel = null, speaker = null;
+      if (toUser) {
+        if (tableData) return { code: 1, output: { ok: false, error: 'TABLE_REQUIRES_BOT', item_id: item.id } };
+        if (containerData) return { code: 1, output: { ok: false, error: 'CONTAINER_REQUIRES_BOT', item_id: item.id } };
+        if (buttonsData) return { code: 1, output: { ok: false, error: 'BUTTONS_REQUIRES_BOT', item_id: item.id } };
+        if (contextData) return { code: 1, output: { ok: false, error: 'CONTEXT_REQUIRES_BOT', item_id: item.id } };
+        if (richText) return { code: 1, output: { ok: false, error: 'RICH_TEXT_REQUIRES_BOT', item_id: item.id } };
+        if (!body) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        const check = await verifyTargetUser(store, toUser);
+        if (check.error) return { code: 1, output: { ok: false, error: check.error, item_id: item.id } };
+        const opened = await slackApi('conversations.open', { users: toUser });
+        if (!opened.ok || !opened.channel?.id) {
+          return { code: 1, output: { ok: false, error: opened.error || 'DM_OPEN_FAILED', item_id: item.id } };
+        }
+        targetChannel = opened.channel.id;
+        speaker = 'owner';
+      } else {
+        const check = await verifyTargetChannel(toChannel, asOwner);
+        if (check.error) return { code: 1, output: { ok: false, error: check.error, item_id: item.id } };
+        targetChannel = toChannel;
+        speaker = check.speaker;
+        if (speaker === 'owner') {
+          if (tableData) return { code: 1, output: { ok: false, error: 'TABLE_REQUIRES_BOT', item_id: item.id } };
+          if (containerData) return { code: 1, output: { ok: false, error: 'CONTAINER_REQUIRES_BOT', item_id: item.id } };
+          if (buttonsData) return { code: 1, output: { ok: false, error: 'BUTTONS_REQUIRES_BOT', item_id: item.id } };
+          if (contextData) return { code: 1, output: { ok: false, error: 'CONTEXT_REQUIRES_BOT', item_id: item.id } };
+          if (richText) return { code: 1, output: { ok: false, error: 'RICH_TEXT_REQUIRES_BOT', item_id: item.id } };
+          if (!body) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        }
+      }
+
+      const usingOwner = speaker === 'owner';
+      const token = usingOwner ? TOKEN : BOT_TOKEN;
+      let staged = [];
+      if (read.images.length) {
+        const upload = await stageImages(read.images, token);
+        if (upload.error) return { code: 1, output: { ok: false, error: upload.error, item_id: item.id } };
+        staged = upload.staged;
+      }
+
+      const signature = SIGNATURES.triggered;
+      const botBlocks = () => {
+        const arr = [];
+        if (body) arr.push(bodyBlockFor(body, richText));
+        if (tableData) arr.push(tableData.block);
+        if (containerData) arr.push(...containerData.blocks);
+        if (buttonsData) arr.push(buttonsData.block);
+        if (contextData) arr.push(contextData.block);
+        return arr;
+      };
+      const fallback = body || tableData?.headerSummary || containerData?.title || buttonsData?.firstText || contextText || '';
+      let channel = null, ts = null, images;
+      if (staged.length) {
+        const blocks = usingOwner ? signedPayload(targetChannel, body, signature).blocks : botBlocks();
+        let shared;
+        try {
+          shared = await slackRead('files.completeUploadExternal', {
+            files: JSON.stringify(staged), channel_id: targetChannel,
+            ...(cleanThreadTs ? { thread_ts: cleanThreadTs } : {}),
+            blocks: JSON.stringify(blocks),
+          }, token);
+        } catch {
+          shared = { ok: false, error: 'IMAGE_SHARE_FAILED' };
+        }
+        if (shared.ok) {
+          channel = targetChannel;
+          ts = await findShareTs(targetChannel, cleanThreadTs, staged[0].id);
+          if (ts && usingOwner) recordSentTs(ts);
+          images = { ok: true, count: staged.length };
+        } else {
+          images = { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' };
+        }
+      }
+      if (!channel) {
+        if (speaker === 'bot') {
+          const res = await botApi('chat.postMessage', {
+            channel: targetChannel, text: previewText(fallback), blocks: botBlocks(),
+            ...(cleanThreadTs ? { thread_ts: cleanThreadTs } : {}), unfurl_links: false,
+          });
+          if (!res.ok || !res.ts) {
+            return { code: 1, output: { ok: false, error: botRefused(res.error) || 'SLACK_POST_FAILED', item_id: item.id, ...(images ? { images } : {}) } };
+          }
+          channel = res.channel || targetChannel;
+          ts = res.ts;
+        } else {
+          const payload = { ...signedPayload(targetChannel, body, signature), ...(cleanThreadTs ? { thread_ts: cleanThreadTs } : {}), unfurl_links: false };
+          const res = await slackApi('chat.postMessage', payload);
+          if (!res.ok || !res.ts) {
+            return { code: 1, output: { ok: false, error: res.error || 'SLACK_POST_FAILED', item_id: item.id, ...(images ? { images } : {}) } };
+          }
+          recordSentTs(res.ts);
+          channel = res.channel || targetChannel;
+          ts = res.ts;
+        }
+      }
+      // 跨目标发频道时记为 bot_forward 而非 bot：既避免原频道误建 Slack agent 会话，也让 close 自动在 Bot DM 同步结果给 Owner。
+      if (!item.reply_ts) store.recordReply(item.id, channel, ts, usingOwner ? 'owner' : 'bot_forward');
+      const open = store.stillOpen(item);
+      return { code: 0, output: {
+        ok: true, ts, channel, item_id: item.id, as: usingOwner ? 'owner' : 'bot', to: toUser ? 'user' : 'channel', target: toUser || toChannel,
+        ...(cleanThreadTs ? { thread_ts: cleanThreadTs } : {}),
+        ...(images ? { images } : {}), ...(richText ? { rich_text: true } : {}), ...(tableData ? { table: true } : {}), ...(containerData ? { container: true } : {}), ...(buttonsData ? { buttons: true } : {}), ...(contextData ? { context: true } : {}),
         still_open: { conversation: open.conversation.map((i) => i.id), batch: open.batch.map((i) => i.id) },
       } };
     });

@@ -160,6 +160,7 @@ node item-cli.mjs brief [--since <ISO>]
 
 ```bash
 node slack-cli.mjs reply-item <id> [正文...] [--image <路径>]... [--rich-text] [--plan-file <plan.json>] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] [--as-owner | --to-owner [--summary <一两行摘要>]]
+node slack-cli.mjs send-item <id> (--to-user <U…> | --to-channel <C…|G…> [--thread-ts <ts>]) [正文...] [--image <路径>]... [--rich-text] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] [--as-owner]
 node slack-cli.mjs plan-item <id> (--plan-file <plan.json> [--text "<一句话进展>"] | --clear)
 node slack-cli.mjs eyes-item <id>
 node slack-cli.mjs thread-item <id>
@@ -185,6 +186,7 @@ node slack-cli.mjs react|unreact <channel> <timestamp> <name>
 - **图片校验**：`--image` 最多 10 张、单张 ≤ 20 MB，按文件头魔数校验 PNG/JPEG/GIF/WebP（不信扩展名），图文通过 `files.completeUploadExternal` 合为同一条消息发出。
 - **超长分段与原地更新**：`send` / `reply` 超过 11,800 字符按段落自动续发至同一 thread；`update` 仅允许编辑 Bot 自身消息，并自动截断顶层 fallback preview 以避开 Slack `msg_too_long`。
 - **私发给主人**：`reply-item --to-owner` 将结果发至 Bot DM 而不回原 thread，支持 `--summary <一两行摘要>`。`reply-item --to-owner` 与 `tell-owner` 在正文偏长（> 300 字或 > 5 行）时强制要求传入 `--summary`（否则拒发并返回 `SUMMARY_REQUIRED`），主楼只发极简标题与摘要，完整正文（及图片）按段下沉进该主楼的 thread，避免 Bot 私聊刷屏。
+- **跨目标发给同事或内部频道（`send-item`）**：绑定账本事项编号，程序硬校验该事项非已关闭/待审批状态且满足 `entry === 'self' || approved_at != null`（否则拦截 `OWNER_AUTH_REQUIRED` / `NOT_APPROVED`）。`--to-user <U…>` 校验目标为同 workspace 内部人类成员（拒外部/访客/Bot/自己），经 `conversations.open` 打开 1:1 DM 并以主人账号发出、强制附 `Triggered by Owner` 签名；`--to-channel <C…|G…> [--thread-ts <ts>]` 校验非私聊/归档/外部 Slack Connect 共享频道（`is_ext_shared`），按 `channelIdentity` 由 Bot 发出（私有频道未进报 `BOT_NOT_IN_CHANNEL`）。照常执行 `findSecret` 出站防泄漏；发频道记 `reply_as = 'bot_forward'`，不触发原频道 agent 会话且 `close` 时自动在 Bot DM 同步结果给主人。
 
 ## 主人控制面（Slack Bot DM）
 

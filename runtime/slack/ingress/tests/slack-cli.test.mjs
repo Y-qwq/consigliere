@@ -1854,3 +1854,171 @@ test('reply-item, update, and tell-owner support --rich-text, --table-file, and 
   assert.equal((await f.cli('reply-item', String(f.item.id), '正文', '--table-file', secretTable)).code, 2);
   assert.equal((await f.cli('reply-item', String(f.item.id), '正文', '--context', `leak ${fakeToken}`)).code, 2);
 });
+
+test('send-item sends to internal colleague 1:1 DM or internal channel when owner-initiated or approved, and notifies on close', async (t) => {
+  let seq = 0;
+  const users = {
+    [OWNER_ID]: { id: OWNER_ID, team_id: 'TFAKETEAM1', real_name: 'Owner' },
+    UFAKEPEER01: { id: 'UFAKEPEER01', team_id: 'TFAKETEAM1', real_name: 'Peer Member' },
+    UFAKEEXT001: { id: 'UFAKEEXT001', team_id: 'TOTHERTEAM', real_name: 'External User', is_external: true },
+    UFAKEGUEST1: { id: 'UFAKEGUEST1', team_id: 'TFAKETEAM1', real_name: 'Guest', is_restricted: true },
+    UFAKEBOT001: { id: 'UFAKEBOT001', team_id: 'TFAKETEAM1', real_name: 'Some Bot', is_bot: true },
+  };
+  const channels = {
+    CFAKEINT01: { id: 'CFAKEINT01', name: 'internal-eng', is_channel: true, is_im: false, is_mpim: false, is_ext_shared: false },
+    GFAKEPRIV1: { id: 'GFAKEPRIV1', name: 'private-team', is_channel: false, is_private: true, is_im: false, is_mpim: false, is_ext_shared: false },
+    CFAKEEXT01: { id: 'CFAKEEXT01', name: 'shared-client', is_channel: true, is_im: false, is_mpim: false, is_ext_shared: true },
+    GFAKEMPIM1: { id: 'GFAKEMPIM1', name: 'mpdm-group', is_mpim: true },
+  };
+  const f = fixture(t, {
+    bot: true,
+    ledger: { channelIdentity: 'bot' },
+    slack: (call, token) => {
+      if (call.method === 'users.info') {
+        const u = users[call.body.user];
+        return u ? { ok: true, user: u } : { ok: false, error: 'user_not_found' };
+      }
+      if (call.method === 'conversations.open') {
+        if (call.body.users === OWNER_ID) return { ok: true, channel: { id: 'DFAKEBOT01' } };
+        if (call.body.users === 'UFAKEPEER01') return { ok: true, channel: { id: 'DFAKEPEER9' } };
+        return { ok: false, error: 'user_not_found' };
+      }
+      if (call.method === 'conversations.info') {
+        const ch = channels[call.body.channel];
+        if (!ch) return { ok: false, error: 'channel_not_found' };
+        if (ch.is_private && token === 'fake-bot-token') return { ok: false, error: 'channel_not_found' };
+        return { ok: true, channel: ch };
+      }
+      if (call.method === 'chat.getPermalink') return { ok: true, permalink: `https://slack.invalid/archives/${call.body.channel}/p${call.body.message_ts.replace('.', '')}` };
+      if (call.method === 'chat.postMessage') return { ok: true, ts: `${960 + ++seq}.1`, channel: call.body.channel };
+      if (call.method === 'chat.update') return { ok: true, ts: call.body.ts, channel: call.body.channel };
+      if (call.method === 'reactions.remove') return { ok: true };
+      return { ok: true };
+    },
+  });
+  const record = (...argv) => runItemCommand(argv, { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now });
+
+  const selfItem = f.withStore((store) => {
+    const { item } = store.record({
+      channel: 'DFAKEDM001', messageTs: '701.2', threadTs: '701.0', conversation: 'DFAKEDM001:701.0', requester: OWNER_ID, entry: 'self',
+    });
+    return store.enrich(item.id, { requesterKind: 'owner' });
+  });
+  await record('outcome', String(selfItem.id), 'semi', '--topic', '转发总结给 Peer', '--summary', '把讨论总结发给 Peer', '--confirmed', '总结发给 Peer');
+  const dmSent = await f.cli('send-item', String(selfItem.id), '--to-user', 'UFAKEPEER01', '会议总结如下');
+  assert.equal(dmSent.code, 0);
+  assert.deepEqual(
+    [dmSent.output.ok, dmSent.output.as, dmSent.output.to, dmSent.output.target, dmSent.output.channel],
+    [true, 'owner', 'user', 'UFAKEPEER01', 'DFAKEPEER9'],
+  );
+  const dmPost = posts(f).at(-1);
+  assert.equal(dmPost.token, 'fake-user-token');
+  assert.equal(dmPost.body.channel, 'DFAKEPEER9');
+  assert.equal(dmPost.body.thread_ts, undefined);
+  assert.equal(dmPost.body.blocks.at(-1).elements[0].text, SIG_TRIGGERED);
+  assert.ok(f.sentTs().includes(dmSent.output.ts));
+  const storedSelf = f.withStore((store) => store.get(selfItem.id));
+  assert.deepEqual([storedSelf.reply_channel, storedSelf.reply_as], ['DFAKEPEER9', 'owner']);
+  const closedSelf = await record('close', String(selfItem.id), '--evidence', '已将讨论总结私发给 Peer');
+  assert.equal(closedSelf.notice, 'sent');
+
+  const chanItem = f.withStore((store) => {
+    const { item } = store.record({
+      channel: 'DFAKEDM001', messageTs: '702.2', threadTs: '702.0', conversation: 'DFAKEDM001:702.0', requester: OWNER_ID, entry: 'self',
+    });
+    return store.enrich(item.id, { requesterKind: 'owner' });
+  });
+  await record('outcome', String(chanItem.id), 'semi', '--topic', '同步结论到频道', '--summary', '发到 internal-eng', '--confirmed', '发到 internal-eng');
+  const chSent = await f.cli('send-item', String(chanItem.id), '--to-channel', 'CFAKEINT01', '--thread-ts', '888.0', '--rich-text', '**结论**已同步');
+  assert.equal(chSent.code, 0);
+  assert.deepEqual(
+    [chSent.output.as, chSent.output.to, chSent.output.target, chSent.output.thread_ts, chSent.output.rich_text],
+    ['bot', 'channel', 'CFAKEINT01', '888.0', true],
+  );
+  const chPost = posts(f).at(-1);
+  assert.equal(chPost.token, 'fake-bot-token');
+  assert.equal(chPost.body.thread_ts, '888.0');
+  assert.equal(chPost.body.blocks[0].type, 'rich_text');
+  assert.equal(f.withStore((store) => store.get(chanItem.id)).reply_as, 'bot_forward');
+  const closedChan = await record('close', String(chanItem.id), '--evidence', '已发到 #internal-eng');
+  assert.equal(closedChan.notice, 'sent');
+
+  const privItem = f.withStore((store) => store.record({
+    channel: 'DFAKEDM001', messageTs: '703.2', threadTs: '703.0', conversation: 'DFAKEDM001:703.0', requester: OWNER_ID, entry: 'self',
+  }).item);
+  const postsBeforePriv = posts(f).length;
+  const privRefused = await f.cli('send-item', String(privItem.id), '--to-channel', 'GFAKEPRIV1', '私有频道通知');
+  assert.deepEqual([privRefused.code, privRefused.output.error], [1, 'BOT_NOT_IN_CHANNEL']);
+  assert.equal(posts(f).length, postsBeforePriv);
+  const privAsOwner = await f.cli('send-item', String(privItem.id), '--to-channel', 'GFAKEPRIV1', '--as-owner', '私有频道通知');
+  assert.deepEqual([privAsOwner.code, privAsOwner.output.as], [0, 'owner']);
+  assert.equal(posts(f).at(-1).body.blocks.at(-1).elements[0].text, SIG_TRIGGERED);
+
+  const mentionItem = f.withStore((store) => {
+    const { item } = store.record({
+      channel: 'CFAKECHAN1', messageTs: '704.2', threadTs: '704.0', conversation: 'CFAKECHAN1:704.0', requester: 'UFAKEPEER01', entry: 'mention',
+    });
+    return store.enrich(item.id, { requesterKind: 'member' });
+  });
+  const unauth = await f.cli('send-item', String(mentionItem.id), '--to-user', 'UFAKEPEER01', '未经授权');
+  assert.deepEqual([unauth.code, unauth.output.error], [1, 'OWNER_AUTH_REQUIRED']);
+  await record('outcome', String(mentionItem.id), 'semi', '--topic', '转告', '--summary', '转告给 Peer');
+  const waitingApproval = await f.cli('send-item', String(mentionItem.id), '--to-user', 'UFAKEPEER01', '未点批准');
+  assert.deepEqual([waitingApproval.code, waitingApproval.output.error], [1, 'NOT_APPROVED']);
+  await record('approve', String(mentionItem.id), '--note', '发吧');
+  const approvedSend = await f.cli('send-item', String(mentionItem.id), '--to-user', 'UFAKEPEER01', '已批准转发');
+  assert.deepEqual([approvedSend.code, approvedSend.output.as], [0, 'owner']);
+
+  const selfSemi = f.withStore((store) => store.record({
+    channel: 'DFAKEDM001', messageTs: '705.2', threadTs: '705.0', conversation: 'DFAKEDM001:705.0', requester: OWNER_ID, entry: 'self',
+  }).item);
+  await record('outcome', String(selfSemi.id), 'semi', '--topic', '先看草稿', '--summary', '等确认');
+  assert.deepEqual((await f.cli('send-item', String(selfSemi.id), '--to-user', 'UFAKEPEER01', '绕过')).output.error, 'NOT_APPROVED');
+  assert.deepEqual((await f.cli('send-item', String(selfItem.id), '--to-user', 'UFAKEPEER01', '重复')).output.error, 'ITEM_CLOSED');
+
+  const guardItem = f.withStore((store) => store.record({
+    channel: 'DFAKEDM001', messageTs: '706.2', threadTs: '706.0', conversation: 'DFAKEDM001:706.0', requester: OWNER_ID, entry: 'self',
+  }).item);
+  const postsBeforeGuard = posts(f).length;
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-user', OWNER_ID, '发给自己')).output.error, 'USE_TO_OWNER');
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-user', 'UFAKEEXT001', '外部')).output.error, 'TARGET_NOT_MEMBER');
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-user', 'UFAKEGUEST1', '访客')).output.error, 'TARGET_NOT_MEMBER');
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-user', 'UFAKEBOT001', '机器人')).output.error, 'TARGET_NOT_MEMBER');
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-user', 'UFAKEMISS01', '不存在')).output.error, 'TARGET_USER_NOT_FOUND');
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-channel', 'CFAKEEXT01', '外部群')).output.error, 'TARGET_EXTERNAL_CHANNEL');
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-channel', 'GFAKEMPIM1', '多人私聊')).output.error, 'INVALID_TARGET');
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-channel', 'DFAKEPEER9', '私聊ID')).output.error, 'INVALID_TARGET');
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-user', 'UFAKEPEER01', '--thread-ts', '1.1', '错参数')).output.error, 'USAGE');
+  assert.equal((await f.cli('send-item', String(guardItem.id), '--to-user', 'UFAKEPEER01', '--rich-text', '正文')).output.error, 'RICH_TEXT_REQUIRES_BOT');
+  assert.equal(posts(f).length, postsBeforeGuard);
+
+  const leaked = await f.cli('send-item', String(guardItem.id), '--to-user', 'UFAKEPEER01', `secret ${fakeToken}`);
+  assert.deepEqual([leaked.code, leaked.output.error, leaked.output.handed_to_owner], [2, 'SECRET_PATTERN', true]);
+  assert.equal(f.withStore((store) => store.get(guardItem.id)).status, 'awaiting_owner');
+});
+
+test('send-item supports top-level image attachments using conversations.history when no thread_ts is given', async (t) => {
+  const f = fixture(t, {
+    ledger: { channelIdentity: 'bot' },
+    slack: fileSlack((call) => {
+      if (call.method === 'users.info') return { ok: true, user: { id: call.body.user, team_id: 'TFAKETEAM1', real_name: 'Member' } };
+      if (call.method === 'conversations.open') return { ok: true, channel: { id: 'DFAKEPEER9' } };
+      if (call.method === 'conversations.history') {
+        return { ok: true, messages: [{ ts: '977.1', files: [{ id: 'FFAKEFILE1' }] }] };
+      }
+      return { ok: true };
+    }),
+  });
+  const selfItem = f.withStore((store) => store.record({
+    channel: 'DFAKEDM001', messageTs: '710.2', threadTs: '710.0', conversation: 'DFAKEDM001:710.0', requester: OWNER_ID, entry: 'self',
+  }).item);
+  const img = writeFile(f, 'summary.png', PNG);
+  const res = await f.cli('send-item', String(selfItem.id), '--to-user', 'UFAKEPEER01', '附图总结', '--image', img);
+  assert.equal(res.code, 0);
+  assert.deepEqual([res.output.channel, res.output.ts, res.output.images], ['DFAKEPEER9', '977.1', { ok: true, count: 1 }]);
+  const complete = f.calls.find((c) => c.method === 'files.completeUploadExternal');
+  assert.equal(complete.body.channel_id, 'DFAKEPEER9');
+  assert.equal(complete.body.thread_ts, undefined);
+  assert.ok(f.calls.some((c) => c.method === 'conversations.history' && c.body.channel === 'DFAKEPEER9'));
+  assert.deepEqual(f.sentTs(), ['977.1']);
+});
