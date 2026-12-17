@@ -11,32 +11,48 @@ const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const USAGE = `Usage: node item-cli.mjs <command>
   list [--open] [--status <status>] [--conversation <key>] [--session <id>]
   show <id>
-  outcome <id> <${OUTCOMES.join('|')}> [--topic <short topic>] [--thread-title <thread title>] [--summary <text>] [--remind-at <ISO time>] [--confirmed <owner's words>]
-  approve <id> [--note <text>]
+  outcome <id> <${OUTCOMES.join('|')}> [--topic <short topic>] [--thread-title <thread title>] [--summary <text> | --summary-stdin] [--remind-at <ISO time>] [--confirmed <owner's words>]
+  approve <id> (--note <text> | --note-stdin)
   link <id> --session <id>
   dispatch <id> --session <id> [--lookback-minutes <n>]
   lookback <id> --minutes <n>
   remind <id> --at <ISO time>
-  ask <id> --question <text> [--wait-minutes <n>]
-  close <id> [--evidence <text>] [--notify]
-  resolve <id> --evidence <text> [--quiet]
-  stop <id> [--note <text>]
+  ask <id> (--question <text> | --question-stdin) [--wait-minutes <n>]
+  close <id> [--evidence <text> | --evidence-stdin] [--notify]
+  resolve <id> (--evidence <text> | --evidence-stdin) [--quiet]
+  stop <id> [--note <text> | --note-stdin]
   brief [--since <ISO time>]`;
+
+const BOOL_FLAGS = new Set(['open', 'notify', 'quiet', 'summary-stdin', 'evidence-stdin', 'note-stdin', 'question-stdin']);
 
 function parse(argv) {
   const positional = [], flags = {};
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) { positional.push(arg); continue; }
+    const name = arg.slice(2);
+    if (BOOL_FLAGS.has(name)) { flags[name] = true; continue; }
     const next = argv[i + 1];
-    if (next === undefined || next.startsWith('--')) flags[arg.slice(2)] = true;
-    else { flags[arg.slice(2)] = next; i++; }
+    if (next === undefined || next.startsWith('--')) flags[name] = true;
+    else { flags[name] = next; i++; }
   }
   return { positional, flags };
 }
 
 const fail = (code) => Object.assign(new Error(code), { code });
 const text = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+
+function readStdin(stdin) {
+  if (typeof stdin === 'string') return stdin;
+  if (Buffer.isBuffer(stdin)) return stdin.toString('utf8');
+  try { return fs.readFileSync(0, 'utf8'); } catch { return ''; }
+}
+
+function textOrStdin(flags, name, stdinFlag, stdin) {
+  if (flags[name] !== undefined && flags[stdinFlag] === true) throw fail('USAGE');
+  if (flags[stdinFlag] === true) return text(readStdin(stdin));
+  return text(flags[name]);
+}
 
 function minutesFlag(value, name) {
   const n = Number(value);
@@ -60,7 +76,7 @@ function view(item) {
   return out;
 }
 
-export function runItemCli(argv, { baseDir = BASE_DIR, now = () => Date.now() } = {}) {
+export function runItemCli(argv, { baseDir = BASE_DIR, now = () => Date.now(), stdin = null } = {}) {
   const { positional, flags } = parse(argv);
   const [command, id, extra] = positional;
   const config = readLedgerConfig(path.join(baseDir, 'config.json'));
@@ -91,11 +107,12 @@ export function runItemCli(argv, { baseDir = BASE_DIR, now = () => Date.now() } 
         // Owner 本人已经说了可以做（例如他 @自己 交办时点名的外部变更）：记结局的同时记下他的原话，不再去问他。
         const confirmed = text(flags.confirmed);
         if (flags.confirmed !== undefined && (!confirmed || !['semi', 'manual'].includes(extra))) throw fail('CONFIRMED_INVALID');
-        const item = store.setOutcome(id, extra, { summary: text(flags.summary), remindAt, topic: text(flags.topic), threadTitle: text(flags['thread-title']) });
+        const summary = textOrStdin(flags, 'summary', 'summary-stdin', stdin);
+        const item = store.setOutcome(id, extra, { summary, remindAt, topic: text(flags.topic), threadTitle: text(flags['thread-title']) });
         return changed(confirmed ? store.approve(item.id, confirmed) : item);
       }
       case 'approve': {
-        const note = text(flags.note);
+        const note = textOrStdin(flags, 'note', 'note-stdin', stdin);
         if (!note) throw fail('NOTE_REQUIRED');
         return changed(store.approve(id, note));
       }
@@ -113,21 +130,21 @@ export function runItemCli(argv, { baseDir = BASE_DIR, now = () => Date.now() } 
         return changed(store.setReminder(id, timeFlag(flags.at, 'AT')));
       case 'ask': {
         // 问了请求方之后等多久：默认按提醒间隔算工作分钟，到点没回答就叫助理回头看。
-        const question = text(flags.question);
+        const question = textOrStdin(flags, 'question', 'question-stdin', stdin);
         if (!question) throw fail('QUESTION_REQUIRED');
         const wait = flags['wait-minutes'] ? minutesFlag(flags['wait-minutes'], 'WAIT_MINUTES') : config.remindAfterMinutes;
         return changed(store.ask(id, question, addWorkMinutes(now(), wait, config.workHours)));
       }
       case 'close':
-        return changed(store.close(id, text(flags.evidence)));
+        return changed(store.close(id, textOrStdin(flags, 'evidence', 'evidence-stdin', stdin)));
       case 'resolve': {
         // 核实了等 Owner 处理或确认的事已经在外面办完（PR 已合并、已部署）：记下事实结掉，依据必填。
-        const evidence = text(flags.evidence);
+        const evidence = textOrStdin(flags, 'evidence', 'evidence-stdin', stdin);
         if (!evidence) throw fail('EVIDENCE_REQUIRED');
         return changed(store.resolveVerified(id, evidence));
       }
       case 'stop':
-        return changed(store.stop(id, text(flags.note)));
+        return changed(store.stop(id, textOrStdin(flags, 'note', 'note-stdin', stdin)));
       case 'brief': {
         // 每日简报的唤醒内容里带着 since；Owner 临时要看时不带，默认看最近 24 小时。
         const since = flags.since ? timeFlag(flags.since, 'SINCE') : now() - 24 * 3600000;

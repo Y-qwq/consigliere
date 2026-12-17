@@ -469,7 +469,7 @@ const REASON_TEXT = {
   unanswered: `这些事问了请求方，到时间还没有回答：再问一次、按你给的默认方案办并说明，或者转给 ${OWNER.name}。`,
   lookback: '回头看：这些事在处理中，到了回头看的时间。办完了就核对、回复、结掉；还在跑就不动；卡住了就处理并说明。',
   owner_approved: `${OWNER.name} 已在 bot 私聊点击按钮确认放行（账本已记 approve）：按方案执行、回复、结掉。`,
-  owner_feedback: `${OWNER.name} 在 bot 私聊补充了前置条件或修改意见（尚未放行）：按他的意见先做只读准备、调整方案或回复，需确认的用 outcome semi 更新卡片，不要越权执行外部变更。`,
+  owner_feedback: `${OWNER.name} 在 bot 私聊提交了补充/修改意见（未放行原高危方案；卡片已自动切为处理中）：按他的新意见办理。若需开子任务或耗时准备，先在 bot 私聊用 notify-item 或 plan-item 简短回执一句进度再等待。若他明确把动作改成了可直接执行的新指令（如「cr 没问题就 approve」「只回复不合入」），按新指令执行，满足条件后用 approve 记下他的原话并在 bot 私聊汇报后 close 闭环，不要把已被他改掉的旧方案（如合入）再挂回审批卡；只有仍需他确认外部变更时，才用 outcome semi 更新卡片。`,
 };
 
 function taskText(mention, conversation, items, reason, botChannel, created, extraNote = null) {
@@ -612,12 +612,12 @@ async function handleInteractive(payload) {
       trace('interactive', receipt, { action: 'item_reject_submit', item_id: itemId, result: 'stale' });
       return;
     }
-    const note = reason ? `${OWNER.name} 拒绝：${reason}` : `${OWNER.name} 点击了「拒绝」`;
+    const note = reason ? `${OWNER.name} 不执行：${reason}` : `${OWNER.name} 点击了「不执行」`;
     const stopped = store.stop(current.id, note);
     await owner.removeEyes(stopped).catch(() => null);
     await owner.refreshHead(stopped).catch(() => null);
-    // 只有 Owner 实际写了原因才留一条 thread 记录；留空直接拒绝只原地改主楼，不刷私聊。
-    if (reason) await owner.postThreadNote(stopped, `❌ **${OWNER.name} 拒绝了这项确认**\n\n**原因**：${reason}`, 'reject').catch(() => null);
+    // 只有 Owner 实际写了原因才留一条 thread 记录；留空直接结束只原地改主楼，不刷私聊。
+    if (reason) await owner.postThreadNote(stopped, `❌ **${OWNER.name} 选择不执行此方案**\n\n**原因**：${reason}`, 'reject').catch(() => null);
     trace('interactive', receipt, { action: 'item_reject_submit', item_id: stopped.id, has_reason: Boolean(reason) });
     return;
   }
@@ -641,14 +641,16 @@ async function handleInteractive(payload) {
     if (shouldApprove) {
       const approved = store.approve(current.id, `${OWNER.name} 附条件放行：${note}`);
       await owner.refreshHead(approved).catch(() => null);
-      await owner.postThreadNote(approved, `✅ **${OWNER.name} 补充说明并放行**\n\n${note}`, 'approve').catch(() => null);
+      await owner.postThreadNote(approved, `✅ **${OWNER.name} 补充说明并确认执行**\n\n${note}`, 'approve').catch(() => null);
       trace('interactive', receipt, { action: 'item_revise_submit', item_id: approved.id, result: 'approved' });
       await deliver(store, approved.conversation, [approved], 'owner_approved', note);
       return;
     }
-    await owner.postThreadNote(current, `✏️ **${OWNER.name} 补充意见（待调整方案）**\n\n${note}`, 'feedback').catch(() => null);
-    trace('interactive', receipt, { action: 'item_revise_submit', item_id: current.id, result: 'feedback' });
-    await deliver(store, current.conversation, [current], 'owner_feedback', note);
+    const revising = store.revise(current.id, `${OWNER.name} 补充意见：${note}`);
+    await owner.refreshHead(revising).catch(() => null);
+    await owner.postThreadNote(revising, `✏️ **${OWNER.name} 补充意见（处理中）**\n\n${note}`, 'feedback').catch(() => null);
+    trace('interactive', receipt, { action: 'item_revise_submit', item_id: revising.id, result: 'feedback' });
+    await deliver(store, revising.conversation, [revising], 'owner_feedback', note);
     return;
   }
 
@@ -697,7 +699,7 @@ async function handleInteractive(payload) {
       trace('interactive', receipt, { action: actionId, item_id: item.id, result: 'stale' });
       return;
     }
-    const label = actionId === 'item_approve' ? '批准' : `交给 ${OWNER.assistantName || '助理'} 办`;
+    const label = actionId === 'item_approve' ? '按方案执行' : `让 ${OWNER.assistantName || '助理'} 办`;
     const approved = store.approve(item.id, `${OWNER.name} 点击了「${label}」`);
     await owner.refreshHead(approved).catch(() => null);
     trace('interactive', receipt, { action: actionId, item_id: approved.id, result: 'approved' });
@@ -740,7 +742,7 @@ async function handleInteractive(payload) {
     const opened = await owner.openRejectModal(payload.trigger_id, item);
     trace('interactive', receipt, { action: actionId, item_id: item.id, result: opened.ok ? 'modal_opened' : opened.error });
     if (!opened.ok) {
-      await owner.postThreadNote(item, '弹窗打开失败，请再点一次「拒绝」，或直接在本 thread 回复拒绝原因。', 'note').catch(() => null);
+      await owner.postThreadNote(item, '弹窗打开失败，请再点一次「不执行」，或直接在本 thread 回复原因。', 'note').catch(() => null);
     }
     return;
   }

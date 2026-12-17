@@ -1158,10 +1158,10 @@ test('interactive buttons on owner summary cards approve, reject with optional m
     },
   });
   const rejected = f.withStore((s) => s.get(semiReject));
-  assert.deepEqual([rejected.status, rejected.evidence, rejected.eyes_by], ['stopped', 'Owner 拒绝：P1 未修完，先补单测再审', null]);
+  assert.deepEqual([rejected.status, rejected.evidence, rejected.eyes_by], ['stopped', 'Owner 不执行：P1 未修完，先补单测再审', null]);
   assert.match(f.updates.at(-1).text, /^\*\*⚪ 已停｜p1-override\*\*/);
   assert.equal(f.updates.at(-1).blocks.some((b) => b.type === 'actions'), false);
-  assert.deepEqual([f.posts.at(-1).thread_ts, f.posts.at(-1).text], ['8502.1', '❌ **Owner 拒绝了这项确认**\n\n**原因**：P1 未修完，先补单测再审']);
+  assert.deepEqual([f.posts.at(-1).thread_ts, f.posts.at(-1).text], ['8502.1', '❌ **Owner 选择不执行此方案**\n\n**原因**：P1 未修完，先补单测再审']);
 
   // 3. 手动事项：静音提醒（不发 thread，主楼去掉静音按钮，到点不再提醒）→ 我已办完。
   const manualResolve = await makeWaiting('503.1', 'manual', 'manual-done');
@@ -1202,7 +1202,8 @@ test('interactive buttons on owner summary cards approve, reject with optional m
   assert.match(f.updates.at(-1).text, /^\*\*🔴 交给你处理｜takeover-case\*\*/);
   assert.deepEqual(f.updates.at(-1).blocks.find((b) => b.type === 'actions').elements.map((e) => e.action_id), ['item_resolve', 'item_delegate', 'item_revise', 'item_stop']);
 
-  // 6. 半自动「补充/改方案」：revise 模式不放行但带意见唤醒 Siri；approve 模式附条件批准放行。
+  // 6. 半自动「改指令」：revise 模式立刻将卡片切为「🔵 按意见处理中」（撤按钮、会话切 processing、清提醒并排 lookback），
+  //    但保持未放行硬锁；助理重新推 semi 后，approve 模式可附条件批准放行。
   const semiRevise = await makeWaiting('507.1', 'semi', 'revise-case');
   await f.interact(f.bridge, blockAction(OWNER, 'item_revise', semiRevise, '8507.1'));
   assert.equal(f.modals.at(-1).view.callback_id, 'item_revise_modal');
@@ -1212,14 +1213,19 @@ test('interactive buttons on owner summary cards approve, reject with optional m
     view: {
       callback_id: 'item_revise_modal',
       private_metadata: JSON.stringify({ itemId: semiRevise }),
-      state: { values: { note_block: { note_input: { value: '先等我配好 GrowthBook 再发' } }, mode_block: { mode_input: { selected_option: { value: 'revise' } } } } },
+      state: { values: { note_block: { note_input: { value: '先等我配好白名单再发' } }, mode_block: { mode_input: { selected_option: { value: 'revise' } } } } },
     },
   });
-  assert.equal(f.withStore((s) => s.get(semiRevise).status), 'awaiting_approval', 'revise mode does not bypass approval');
+  const revisingState = f.withStore((s) => s.get(semiRevise));
+  assert.deepEqual([revisingState.outcome, revisingState.status, revisingState.approved_at, revisingState.remind_at], ['semi', 'in_progress', null, null], 'revise transitions to in_progress without bypassing approval');
+  assert.ok(revisingState.lookback_at > f.clock.t, 'revise arms lookback');
+  assert.match(f.updates.at(-1).text, /^\*\*🔵 按意见处理中｜revise-case\*\*/);
+  assert.equal(f.updates.at(-1).blocks.some((b) => b.type === 'actions'), false, 'revise clears approval buttons on head card');
   assert.equal(f.wakes.length, wakesBeforeRevise + 1);
   assert.equal(f.wakes.at(-1).trigger_reason, 'owner_feedback');
-  assert.match(f.posts.at(-1).text, /先等我配好 GrowthBook 再发/);
+  assert.match(f.posts.at(-1).text, /先等我配好白名单再发/);
 
+  f.withStore((s) => s.setOutcome(semiRevise, 'semi', { topic: 'revise-case', summary: '已调整方案', remindAt: f.clock.t + 120 * MIN }));
   await f.interact(f.bridge, {
     type: 'view_submission', user: { id: OWNER },
     view: {
@@ -1229,6 +1235,7 @@ test('interactive buttons on owner summary cards approve, reject with optional m
     },
   });
   assert.equal(f.withStore((s) => s.get(semiRevise).status), 'in_progress');
+  assert.ok(f.withStore((s) => s.get(semiRevise).approved_at));
   assert.equal(f.wakes.at(-1).trigger_reason, 'owner_approved');
   assert.match(f.posts.at(-1).text, /白名单已开，可以发了/);
 

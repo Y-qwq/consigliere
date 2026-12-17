@@ -144,7 +144,7 @@ node item-cli.mjs brief [--since <ISO>]
 |---|---|---|
 | 初始入账 | `new` | — |
 | `outcome auto` | `in_progress` | 非 `member`/`owner`（且非 Owner 交办/已批准）硬拦 `NOT_MEMBER`；同步加 `:eyes:` 并排首次回头看 |
-| `outcome semi` | `awaiting_approval` | 批准前执行 `dispatch` / `close` / `outcome auto` 均硬拦 `NOT_APPROVED` |
+| `outcome semi` | `awaiting_approval` | 批准前执行 `dispatch` / `close` / `outcome auto` / `send-item` 均硬拦 `NOT_APPROVED`；Owner 点「改指令」提交意见后暂切 `in_progress`（主楼变 `🔵 按意见处理中`、清按钮、会话切 `processing`、排 `lookback`），但未 `approve` 前硬锁照旧生效 |
 | `outcome manual` | `awaiting_owner` | 推送主楼状态卡并排提醒；经 `approve` 后可转交给 Siri 进入 `in_progress` |
 | `outcome fyi` | `done` | 静默归档，进入每日简报计数 |
 | `ask` | `awaiting_requester` | 仅限 `member`/`owner` 且非待审批状态；请求方在同对话回复即自动回 `in_progress` 唤回 Siri |
@@ -159,17 +159,19 @@ node item-cli.mjs brief [--since <ISO>]
 ## 出口闸门（`slack-cli.mjs`）
 
 ```bash
-node slack-cli.mjs reply-item <id> [正文...] [--image <路径>]... [--rich-text] [--plan-file <plan.json>] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] [--as-owner | --to-owner [--summary <一两行摘要>]]
-node slack-cli.mjs send-item <id> (--to-user <U…> | --to-channel <C…|G…> [--thread-ts <ts>]) [正文...] [--image <路径>]... [--rich-text] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] [--as-owner]
+node slack-cli.mjs reply-item <id> ([正文...] | --body-stdin | --body-file <path>) [--image <路径>]... [--rich-text] [--plan-file <plan.json>] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] [--as-owner | --to-owner [--summary <一两行摘要>]]
+node slack-cli.mjs send-item <id> (--to-user <U…> | --to-channel <C…|G…> [--thread-ts <ts>]) ([正文...] | --body-stdin | --body-file <path>) [--image <路径>]... [--rich-text] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] [--as-owner]
 node slack-cli.mjs plan-item <id> (--plan-file <plan.json> [--text "<一句话进展>"] | --clear)
 node slack-cli.mjs eyes-item <id>
 node slack-cli.mjs thread-item <id>
-node slack-cli.mjs notify-item <id> <要问 Owner 的话...>
-node slack-cli.mjs tell-owner --topic <主题> [--summary <一两行摘要>] [--rich-text] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] [正文...]
-node slack-cli.mjs reply|send <channel> <thread_ts|-> <正文...> [--as-owner]
-node slack-cli.mjs update <channel> <ts> [正文...] [--rich-text] [--plan-file <plan.json>] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>]
+node slack-cli.mjs notify-item <id> ([要问 Owner 的话...] | --body-stdin | --body-file <path>)
+node slack-cli.mjs tell-owner --topic <主题> [--summary <一两行摘要>] [--rich-text] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>] ([正文...] | --body-stdin | --body-file <path>)
+node slack-cli.mjs reply|send <channel> <thread_ts|-> ([正文...] | --body-stdin | --body-file <path>) [--as-owner]
+node slack-cli.mjs update <channel> <ts> ([正文...] | --body-stdin | --body-file <path>) [--rich-text] [--plan-file <plan.json>] [--table-file <table.json>] [--container-file <container.json>] [--buttons-file <buttons.json>] [--context <底部元信息>]
 node slack-cli.mjs react|unreact <channel> <timestamp> <name>
 ```
+
+- **安全正文输入（防 shell 命令替换）**：`slack-cli.mjs` 的 `reply-item` / `send-item` / `notify-item` / `tell-owner` / `reply` / `send` / `update` 均支持 `--body-stdin` 与 `--body-file <path>`，`item-cli.mjs` 支持 `--summary-stdin` / `--evidence-stdin` / `--note-stdin` / `--question-stdin`；调用方传含反引号 `` `code` ``、`$` 或多行 Markdown 正文时走单引号 heredoc `<<'EOF'`，避免 bash 双引号下反引号被当命令替换吞字。
 
 - **身份路由**：`channelIdentity: "bot"` 时，公开/私有频道由 Siri Bot 发出（公开频道依赖 `chat:write.public`，私有频道未受邀返回 `BOT_NOT_IN_CHANNEL`，绝不悄悄退回主人账号）；1:1 与多人私聊以主人账号发出。显式 `--as-owner` 可单次切回主人身份。读消息（`thread-item`）一律使用主人 token。
 - **个人身份 AI 双签名**：以主人个人账号发出时，自动附带 context 签名且不可禁用（`--no-sig` 已忽略）：
@@ -193,11 +195,11 @@ node slack-cli.mjs react|unreact <channel> <timestamp> <name>
 当 `ownerChannel: "slack_bot"` 且配置了 `SLACK_BOT_TOKEN` 时启用，采用**「可变主楼状态卡 + 只增不改 Thread 历史」**模式：
 
 - **主楼状态卡（按对话合并复用）**：加粗 `图标 状态｜主题` + 来源/频道/编号/原消息链接 + ≤ 120 字短摘要。同一个 `conversation` 后续再产生新事项通知时，原地刷新已有主楼状态卡并把详情追加到该主楼 thread，不再反复弹新的顶层卡。
-  - `awaiting_approval` 挂 `[ ✅ 批准 ]` `[ ✏️ 补充/改方案 ]` `[ 🙋 我来手动办 ]` `[ ❌ 拒绝 ]`（默认排工作时间提醒）
-  - `awaiting_owner` 挂 `[ ✅ 我已办完 ]` `[ 🤖 交给 Siri 办 ]` `[ ✏️ 补充并交给 Siri ]` `[ ⚪ 不用处理 ]`（默认不排延迟提醒，只进每日简报；显式传 `--remind-at` 仍可提醒）
+  - `awaiting_approval` 挂 `[ ✅ 按方案执行 ]` `[ ✏️ 改指令 ]` `[ 🙋 我自己来 ]` `[ ❌ 不执行 ]`（默认排工作时间提醒）
+  - `awaiting_owner` 挂 `[ ✅ 已办完 ]` `[ 🤖 让 <助理> 办 ]` `[ ✏️ 写指示给 <助理> ]` `[ ⚪ 不用处理 ]`（默认不排延迟提醒，只进每日简报；显式传 `--remind-at` 仍可提醒）
   - 进入在办或终态（`🔵` / `✅` / `⚪`）时原地 `chat.update` 主楼并清空按钮；Owner 在原频道 thread 自己回复后，自动静音该对话下等待卡片的后续提醒并在主楼标注 `原 thread 已回复`。
-- **Thread 历史（Append-only）**：首次通知后立刻在 thread 追加第 1 条完整正文；卡内后续追加仅 `remind` 与 `approval` 显式 `@Owner`，`note` / `done` / `withheld` / `owner` 静默追加不强弹窗；无文本输入的一键按钮只原地更新主楼不再刷 thread，仅用户填写了补充说明或拒绝原因时才追加进 thread。
-- **交互按钮回调**：bridge 复用 Socket Mode 接收 `block_actions` 与 `view_submission`，硬校验 `user.id === Owner`。点「批准 / 交给 Siri 办」直接 `approve` 并唤醒 Siri；点「我来手动办」将 `semi` 原地转为 `manual`（不取消，做完前置准备后仍可点「交给 Siri 办」或「我已办完」）；点「补充/改方案」弹窗输入前置条件或意见，默认仅唤醒 Siri 按意见调整/准备（不放行），也可选「附条件批准放行」；点「拒绝」弹出原因输入框提交后 `stop`；点「我已办完」走 `resolveVerified`；并兼容旧卡片的「静音提醒」。`guard.notifyUnprotected: false` 时非受保护规则同步静默生效，不再发 Bot DM。
+- **Thread 历史（Append-only）**：首次通知后立刻在 thread 追加第 1 条完整正文；卡内后续追加仅 `remind` 与 `approval` 显式 `@Owner`，`note` / `done` / `withheld` / `owner` 静默追加不强弹窗；无文本输入的一键按钮只原地更新主楼不再刷 thread，仅用户填写了补充说明或原因时才追加进 thread。
+- **交互按钮回调**：bridge 复用 Socket Mode 接收 `block_actions` 与 `view_submission`，硬校验 `user.id === Owner`。点「按方案执行 / 让助理办」直接 `approve` 并唤醒助理；点「我自己来」将 `semi` 原地转为 `manual`（不取消，做完前置准备后仍可点「让助理办」或「已办完」）；点「改指令」弹窗输入新指令或条件，默认调用 `revise` 将事项暂切入 `in_progress`（保留未放行 `semi` 硬锁、原地刷新主楼为 `🔵 按意见处理中` 并撤按钮、同步 Slack 会话为 `processing`、清延迟提醒并排 `lookback`）再唤醒助理，也可选「附此条件直接执行原方案」；点「不执行」弹出可选原因输入框提交后 `stop`；点「已办完」走 `resolveVerified`；并兼容旧卡片的「静音提醒」。`guard.notifyUnprotected: false` 时非受保护规则同步静默生效，不再发 Bot DM。
 - **每日简报收敛**：主楼只发 1 行各组计数；有未结待办时 thread 仅展开待办（每组最多 15 条、摘要 ≤ 70 字），已归档组只计总数；无未结待办时只发主楼一行。
 - **私聊访问隔离**：Bot DM 仅服务 Owner。其他人私聊 Bot 一律不入账，仅以英文礼貌说明这是 Owner 的个人助理（每会话每天最多回复一次）。
 

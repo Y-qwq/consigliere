@@ -89,7 +89,10 @@ function stateOf(item) {
   if (item.status === 'awaiting_approval') return { head: '🟡 等你确认', label: '方案', body: item.summary };
   if (item.status === 'awaiting_owner') return { head: '🔴 交给你处理', label: '要你处理', body: item.summary };
   if (item.status === 'awaiting_requester') return { head: '❓ 在等请求方回答', label: '问了', body: item.question };
-  if (item.status === 'in_progress') return { head: item.approved_at != null ? '🔵 已确认，在办' : '🔵 在办', label: '方案', body: item.summary };
+  if (item.status === 'in_progress') {
+    const head = item.approved_at != null ? '🔵 已确认，在办' : item.outcome === 'semi' ? '🔵 按意见处理中' : '🔵 在办';
+    return { head, label: '方案', body: item.summary };
+  }
   if (item.status === 'done') return { head: '✅ 已办完', label: '结果', body: item.evidence || item.summary };
   if (item.status === 'stopped') return { head: '⚪ 已停', label: '停在', body: item.evidence };
   return null;
@@ -142,18 +145,18 @@ export function buttonsForItem(item, assistantName = '助理') {
   if (!item) return [];
   if (item.status === 'awaiting_approval') {
     return [
-      button('✅ 批准', 'item_approve', item.id, 'primary'),
-      button('✏️ 补充/改方案', 'item_revise', item.id),
-      button('🙋 我来手动办', 'item_takeover', item.id),
-      button('❌ 拒绝', 'item_reject', item.id, 'danger'),
+      button('✅ 按方案执行', 'item_approve', item.id, 'primary'),
+      button('✏️ 改指令', 'item_revise', item.id),
+      button('🙋 我自己来', 'item_takeover', item.id),
+      button('❌ 不执行', 'item_reject', item.id, 'danger'),
     ];
   }
   if (item.status === 'awaiting_owner') {
     const name = oneLine(assistantName || '助理', 20);
     return [
-      button('✅ 我已办完', 'item_resolve', item.id, 'primary'),
-      button(`🤖 交给 ${name} 办`, 'item_delegate', item.id),
-      button(`✏️ 补充并交给 ${name}`, 'item_revise', item.id),
+      button('✅ 已办完', 'item_resolve', item.id, 'primary'),
+      button(`🤖 让 ${name} 办`, 'item_delegate', item.id),
+      button(`✏️ 写指示给 ${name}`, 'item_revise', item.id),
       button('⚪ 不用处理', 'item_stop', item.id),
     ];
   }
@@ -689,7 +692,7 @@ export function guardActionBlocks(requestId, text) {
       type: 'actions',
       block_id: `guard_${requestId}`,
       elements: [
-        button('✅ 批准', 'guard_approve', requestId, 'primary'),
+        button('✅ 批准生效', 'guard_approve', requestId, 'primary'),
         button('❌ 拒绝', 'guard_reject', requestId, 'danger'),
       ],
     },
@@ -1073,8 +1076,8 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
       type: 'modal',
       callback_id: 'item_reject_modal',
       private_metadata: JSON.stringify({ itemId: item.id }),
-      title: { type: 'plain_text', text: '拒绝这项确认' },
-      submit: { type: 'plain_text', text: '确认拒绝' },
+      title: { type: 'plain_text', text: '不执行此方案' },
+      submit: { type: 'plain_text', text: '确认不执行' },
       close: { type: 'plain_text', text: '取消' },
       blocks: [
         { type: 'section', text: { type: 'mrkdwn', text: `*#${item.id}｜${safeText(topic)}*` } },
@@ -1082,12 +1085,12 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
           type: 'input',
           block_id: 'reason_block',
           optional: true,
-          label: { type: 'plain_text', text: '拒绝原因（可选，将记录在 thread 里）' },
+          label: { type: 'plain_text', text: '备注原因（可选，留空直接结束）' },
           element: {
             type: 'plain_text_input',
             action_id: 'reason_input',
             multiline: true,
-            placeholder: { type: 'plain_text', text: '留空直接拒绝；填写原因便于后续回溯' },
+            placeholder: { type: 'plain_text', text: '留空直接结束；填写原因便于后续回溯' },
           },
         },
       ],
@@ -1112,18 +1115,18 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
       {
         type: 'input',
         block_id: 'note_block',
-        label: { type: 'plain_text', text: isApproval ? '补充条件 / 修改意见' : `补充说明（前置准备或交给 ${oneLine(assistantName, 20)} 的指示）` },
+        label: { type: 'plain_text', text: isApproval ? `告诉 ${oneLine(assistantName, 20)} 怎么改或怎么办` : `给 ${oneLine(assistantName, 20)} 的指示或补充说明` },
         element: {
           type: 'plain_text_input',
           action_id: 'note_input',
           multiline: true,
-          placeholder: { type: 'plain_text', text: isApproval ? '例如：先等我开好白名单再通知，或第 2 点改为…' : '例如：我已经把配置配好了，按这个口径去回复对方' },
+          placeholder: { type: 'plain_text', text: isApproval ? '例如：cr 没问题就 approve，或先等我开好白名单再发' : '例如：配置我已配好，按这个口径去回复对方' },
         },
       },
     ];
     if (isApproval) {
-      const optRevise = { text: { type: 'plain_text', text: '先按意见改方案 / 做准备（暂不放行）' }, value: 'revise' };
-      const optApprove = { text: { type: 'plain_text', text: '附此条件直接批准放行' }, value: 'approve' };
+      const optRevise = { text: { type: 'plain_text', text: '按新指令办（不执行原方案）' }, value: 'revise' };
+      const optApprove = { text: { type: 'plain_text', text: '附此条件直接执行原方案' }, value: 'approve' };
       blocks.push({
         type: 'input',
         block_id: 'mode_block',
@@ -1140,8 +1143,8 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
       type: 'modal',
       callback_id: 'item_revise_modal',
       private_metadata: JSON.stringify({ itemId: item.id }),
-      title: { type: 'plain_text', text: isApproval ? '补充或修改方案' : `补充并交给 ${oneLine(assistantName, 16)}` },
-      submit: { type: 'plain_text', text: isApproval ? '提交' : `交给 ${oneLine(assistantName, 18)}` },
+      title: { type: 'plain_text', text: isApproval ? '改指令 / 补要求' : `写指示给 ${oneLine(assistantName, 16)}` },
+      submit: { type: 'plain_text', text: isApproval ? '提交' : `让 ${oneLine(assistantName, 18)} 办` },
       close: { type: 'plain_text', text: '取消' },
       blocks,
     };

@@ -7,13 +7,14 @@ import { createOwnerChannel, findSecret, buildPlanBlock, buildContainerBlocks, b
 const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const USAGE = `Usage: node slack-cli.mjs <command>
-  reply-item <item-id> [text...] [--image <path>]... [--rich-text] [--plan-file <json>] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [--as-owner | --to-owner [--summary <short summary>]]
+  reply-item <item-id> [text...] [--body-stdin | --body-file <path>] [--image <path>]... [--rich-text] [--plan-file <json>] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [--as-owner | --to-owner [--summary <short summary>]]
                                      reply in the thread of a ledger item; images go in the same message; --rich-text / --plan-file / --table-file / --container-file / --buttons-file / --context embed native Slack Block Kit blocks (bot replies only).
                                      channels: by the bot when ledger.channelIdentity is "bot"; DMs: as the owner, signed.
+                                     --body-stdin / --body-file: read Markdown body safely without shell quoting/backtick expansion
                                      --as-owner: as the owner this once, only when the owner said so
                                      --to-owner: not in the thread; the bot sends it to the owner in the bot's DM, when the owner asked for it privately;
                                                  bodies over 300 chars or 5 lines require --summary (posts summary at top level and full content in thread)
-  send-item <item-id> (--to-user <U…> | --to-channel <C…|G…> [--thread-ts <ts>]) [text...] [--image <path>]... [--rich-text] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [--as-owner]
+  send-item <item-id> (--to-user <U…> | --to-channel <C…|G…> [--thread-ts <ts>]) [text...] [--body-stdin | --body-file <path>] [--image <path>]... [--rich-text] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [--as-owner]
                                      send a cross-target message tied to an owner-initiated (self) or approved ledger item;
                                      --to-user: internal workspace member only, sent in 1:1 DM as owner (signed);
                                      --to-channel: internal channel only, sent as bot when ledger.channelIdentity is "bot" (or owner with --as-owner)
@@ -22,14 +23,15 @@ const USAGE = `Usage: node slack-cli.mjs <command>
   thread-item <item-id>              read the conversation a ledger item belongs to
   eyes-item <item-id>                add :eyes: to the message of a ledger item
   uneyes-item <item-id>              remove the :eyes: the assistant added to that message
-  notify-item <item-id> <text...>    tell the owner about a ledger item in the assistant bot's DM
+  notify-item <item-id> ([text...] | --body-stdin | --body-file <path>)
+                                     tell the owner about a ledger item in the assistant bot's DM
   mark-item <item-id> [--skip-ts <ts>]
                                      rewrite the item's first notice to its current state (used by item-cli)
-  reply|send <channel> <thread_ts|-> <text...> [--as-owner]
+  reply|send <channel> <thread_ts|-> ([text...] | --body-stdin | --body-file <path>) [--as-owner]
                                      post without a ledger item (routine reports); same identity rule as reply-item; splits overlong bodies into the same message's thread
-  update <channel> <ts> [text...] [--rich-text] [--plan-file <json>] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>]
+  update <channel> <ts> [text...] [--body-stdin | --body-file <path>] [--rich-text] [--plan-file <json>] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>]
                                      edit a bot-authored message in place; supports embedding/refreshing native Slack rich_text, plan, table, container, URL link button, and context blocks
-  tell-owner --topic <topic> [--summary <short summary>] [--rich-text] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [text...]
+  tell-owner --topic <topic> [--summary <short summary>] [--body-stdin | --body-file <path>] [--rich-text] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [text...]
                                      tell the owner something not tied to an item, in the bot's DM (routine reports, rule changes).
                                      bodies over 300 chars or 5 lines require --summary (posts summary at top level and full text in thread)
   react|unreact <channel> <timestamp> <name>`;
@@ -104,6 +106,28 @@ function readTableFile(filePath) {
   const built = buildTableBlock(parsed);
   if (built.error) return { ...built, path: filePath };
   return { block: built.block, headerSummary: built.headerSummary, textForSecretScan: built.textForSecretScan };
+}
+
+function resolveBodyInput(textParts, { bodyStdin = false, bodyFile = null }, stdin) {
+  if (bodyStdin && bodyFile !== null) return { error: 'USAGE', usage: true };
+  if ((bodyStdin || bodyFile !== null) && textParts.length) return { error: 'USAGE', usage: true };
+  if (bodyFile !== null) {
+    try {
+      return { text: fs.readFileSync(bodyFile, 'utf8') };
+    } catch {
+      return { error: 'BODY_FILE_NOT_FOUND', path: bodyFile };
+    }
+  }
+  if (bodyStdin) {
+    if (typeof stdin === 'string') return { text: stdin };
+    if (Buffer.isBuffer(stdin)) return { text: stdin.toString('utf8') };
+    try {
+      return { text: fs.readFileSync(0, 'utf8') };
+    } catch {
+      return { error: 'BODY_STDIN_READ_FAILED' };
+    }
+  }
+  return { text: textParts.join(' ') };
 }
 
 function bodyBlockFor(text, richText) {
@@ -210,7 +234,7 @@ function readImages(paths) {
 // 返回 { code, output }：output 打印成一行 JSON，code 是退出码。
 // 按事项的命令：0 成功，1 失败，2 因命中密钥格式没有发出。
 // 原有的 reply、send、react、unreact 沿用旧约定：Slack 拒绝时退出码仍是 0，结果看输出里的 ok；只有命中密钥格式时为 2。
-export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetch: fetchImpl = globalThis.fetch, now = () => Date.now() } = {}) {
+export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetch: fetchImpl = globalThis.fetch, now = () => Date.now(), stdin = null } = {}) {
   const SECRETS_FILE = path.join(baseDir, 'secrets.json');
   const CONFIG_FILE = path.join(baseDir, 'config.json');
   const OWNER = readOwnerConfig(CONFIG_FILE);
@@ -520,12 +544,16 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   if (action === 'reply-item') {
     const [id, ...rest] = args;
     const textParts = [], imagePaths = [];
-    let asOwner = false, toOwner = false, richText = false, summary = null, planFile = null, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
+    let asOwner = false, toOwner = false, richText = false, bodyStdin = false, bodyFile = null, summary = null, planFile = null, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--as-owner') asOwner = true;
       else if (rest[i] === '--to-owner') toOwner = true;
       else if (rest[i] === '--rich-text') richText = true;
-      else if (rest[i] === '--summary') {
+      else if (rest[i] === '--body-stdin') bodyStdin = true;
+      else if (rest[i] === '--body-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        bodyFile = rest[++i];
+      } else if (rest[i] === '--summary') {
         if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         summary = rest[++i];
       } else if (rest[i] === '--plan-file') {
@@ -548,6 +576,8 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       else imagePaths.push(rest[++i]);
     }
     if ((asOwner && toOwner) || (summary !== null && !toOwner)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    const bodyInput = resolveBodyInput(textParts, { bodyStdin, bodyFile }, stdin);
+    if (bodyInput.error) return { code: 1, ...(bodyInput.usage ? { usage: true } : {}), output: { ok: false, error: bodyInput.error, ...(bodyInput.path ? { path: bodyInput.path } : {}) } };
     const planData = planFile ? readPlanFile(planFile) : null;
     if (planData?.error) return { code: 1, output: { ok: false, ...planData } };
     const tableData = tableFile ? readTableFile(tableFile) : null;
@@ -559,7 +589,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     const contextData = contextText !== null ? buildContextBlock(contextText) : null;
     if (contextData?.error) return { code: 1, output: { ok: false, ...contextData } };
     return withItem(id, async (store, item) => {
-      const body = stripSignature(textParts.join(' '), OWNER);
+      const body = stripSignature(bodyInput.text, OWNER);
       const scanText = [summary, body, planData?.textForSecretScan, tableData?.textForSecretScan, containerData?.textForSecretScan, buttonsData?.textForSecretScan, contextData?.textForSecretScan].filter(Boolean).join('\n');
       const rule = findSecret(scanText);
       const owner = ownerFor(store);
@@ -671,11 +701,15 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   if (action === 'send-item') {
     const [id, ...rest] = args;
     const textParts = [], imagePaths = [];
-    let toUser = null, toChannel = null, threadTs = null, asOwner = false, richText = false, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
+    let toUser = null, toChannel = null, threadTs = null, asOwner = false, richText = false, bodyStdin = false, bodyFile = null, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--as-owner') asOwner = true;
       else if (rest[i] === '--rich-text') richText = true;
-      else if (rest[i] === '--to-user') {
+      else if (rest[i] === '--body-stdin') bodyStdin = true;
+      else if (rest[i] === '--body-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        bodyFile = rest[++i];
+      } else if (rest[i] === '--to-user') {
         if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         toUser = rest[++i];
       } else if (rest[i] === '--to-channel') {
@@ -704,6 +738,8 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     if (!id || Boolean(toUser) === Boolean(toChannel) || (cleanThreadTs !== null && (!toChannel || !cleanThreadTs || cleanThreadTs === '-'))) {
       return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
     }
+    const bodyInput = resolveBodyInput(textParts, { bodyStdin, bodyFile }, stdin);
+    if (bodyInput.error) return { code: 1, ...(bodyInput.usage ? { usage: true } : {}), output: { ok: false, error: bodyInput.error, ...(bodyInput.path ? { path: bodyInput.path } : {}) } };
     const tableData = tableFile ? readTableFile(tableFile) : null;
     if (tableData?.error) return { code: 1, output: { ok: false, ...tableData } };
     const containerData = containerFile ? readContainerFile(containerFile) : null;
@@ -712,7 +748,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     if (buttonsData?.error) return { code: 1, output: { ok: false, ...buttonsData } };
     const contextData = contextText !== null ? buildContextBlock(contextText) : null;
     if (contextData?.error) return { code: 1, output: { ok: false, ...contextData } };
-    const body = stripSignature(textParts.join(' '), OWNER);
+    const body = stripSignature(bodyInput.text, OWNER);
     if (!body && !tableData && !containerData && !buttonsData && !contextData && !imagePaths.length) {
       return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
     }
@@ -720,7 +756,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       if (item.status === 'done' || item.status === 'stopped') {
         return { code: 1, output: { ok: false, error: 'ITEM_CLOSED', item_id: item.id } };
       }
-      if (item.status === 'awaiting_approval' || (item.status === 'awaiting_owner' && item.approved_at == null)) {
+      if (item.status === 'awaiting_approval' || (item.outcome === 'semi' && item.approved_at == null) || (item.status === 'awaiting_owner' && item.approved_at == null)) {
         return { code: 1, output: { ok: false, error: 'NOT_APPROVED', item_id: item.id } };
       }
       if (item.entry !== 'self' && item.approved_at == null) {
@@ -949,8 +985,24 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   if (action === 'notify-item') {
     // 不带 --kind 时是 bot 要问 Owner 的话；--kind 由事项命令内部使用，按事项内容拼通知。
     const [id, ...rest] = args;
-    const kind = rest[0] === '--kind' ? rest[1] : 'note';
-    const words = (rest[0] === '--kind' ? rest.slice(2) : rest).join(' ').trim();
+    let kind = 'note', bodyStdin = false, bodyFile = null;
+    const textParts = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--kind') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        kind = rest[++i];
+      } else if (rest[i] === '--body-stdin') {
+        bodyStdin = true;
+      } else if (rest[i] === '--body-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        bodyFile = rest[++i];
+      } else {
+        textParts.push(rest[i]);
+      }
+    }
+    const bodyInput = resolveBodyInput(textParts, { bodyStdin, bodyFile }, stdin);
+    if (bodyInput.error) return { code: 1, ...(bodyInput.usage ? { usage: true } : {}), output: { ok: false, error: bodyInput.error, ...(bodyInput.path ? { path: bodyInput.path } : {}) } };
+    const words = bodyInput.text.trim();
     if (!['note', 'approval', 'owner', 'done'].includes(kind) || (kind === 'note' && !words)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
     const rule = findSecret(words);
     if (rule) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule } };
@@ -976,7 +1028,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   // 不挂在事项上告诉 Owner 一件事（例行任务、改方法、运行出问题）：bot 私聊里新的一条。
   // 带 --summary 时主楼只发主题 + 一两行摘要，完整正文发进该消息的 thread（避免长篇报告刷屏）；不带时原样发主楼。
   if (action === 'tell-owner') {
-    let topic = null, summary = null, richText = false, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
+    let topic = null, summary = null, richText = false, bodyStdin = false, bodyFile = null, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
     const textParts = [];
     for (let i = 0; i < args.length; i++) {
       if (args[i] === '--topic') {
@@ -987,6 +1039,11 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
         summary = args[++i];
       } else if (args[i] === '--rich-text') {
         richText = true;
+      } else if (args[i] === '--body-stdin') {
+        bodyStdin = true;
+      } else if (args[i] === '--body-file') {
+        if (args[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        bodyFile = args[++i];
       } else if (args[i] === '--table-file') {
         if (args[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         tableFile = args[++i];
@@ -1003,7 +1060,9 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
         textParts.push(args[i]);
       }
     }
-    const body = stripSignature(textParts.join(' '), OWNER);
+    const bodyInput = resolveBodyInput(textParts, { bodyStdin, bodyFile }, stdin);
+    if (bodyInput.error) return { code: 1, ...(bodyInput.usage ? { usage: true } : {}), output: { ok: false, error: bodyInput.error, ...(bodyInput.path ? { path: bodyInput.path } : {}) } };
+    const body = stripSignature(bodyInput.text, OWNER);
     const cleanTopic = topic ? topic.replace(/\s+/g, ' ').trim() : '';
     const cleanSummary = summary ? summary.trim() : null;
     if (!cleanTopic || (!body && !tableFile && !containerFile && !buttonsFile && !contextText)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
@@ -1046,10 +1105,22 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   }
 
   if (action === 'reply' || action === 'send') {
-    const asOwner = args.includes('--as-owner');
-    const [channel, thread_ts, ...textParts] = args.filter((a) => a !== '--as-owner');
+    const [channel, thread_ts, ...rest] = args;
+    let asOwner = false, bodyStdin = false, bodyFile = null;
+    const textParts = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--as-owner') asOwner = true;
+      else if (rest[i] === '--body-stdin') bodyStdin = true;
+      else if (rest[i] === '--body-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        bodyFile = rest[++i];
+      } else textParts.push(rest[i]);
+    }
     if (!channel || !thread_ts) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
-    const cleanBody = stripSignature(textParts.join(' '), OWNER);
+    const bodyInput = resolveBodyInput(textParts, { bodyStdin, bodyFile }, stdin);
+    if (bodyInput.error) return { code: 1, ...(bodyInput.usage ? { usage: true } : {}), output: { ok: false, error: bodyInput.error, ...(bodyInput.path ? { path: bodyInput.path } : {}) } };
+    const cleanBody = stripSignature(bodyInput.text, OWNER);
+    if ((bodyStdin || bodyFile !== null) && !cleanBody) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
     const rule = findSecret(cleanBody);
     if (rule) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule } };
     const chunks = splitBody(cleanBody, MARKDOWN_LIMIT - 200);
@@ -1133,10 +1204,14 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   if (action === 'update') {
     const [channel, ts, ...rest] = args;
     const textParts = [];
-    let richText = false, planFile = null, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
+    let richText = false, bodyStdin = false, bodyFile = null, planFile = null, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--rich-text') richText = true;
-      else if (rest[i] === '--plan-file') {
+      else if (rest[i] === '--body-stdin') bodyStdin = true;
+      else if (rest[i] === '--body-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        bodyFile = rest[++i];
+      } else if (rest[i] === '--plan-file') {
         if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         planFile = rest[++i];
       } else if (rest[i] === '--table-file') {
@@ -1153,7 +1228,9 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
         contextText = rest[++i];
       } else textParts.push(rest[i]);
     }
-    const cleanBody = stripSignature(textParts.join(' '), OWNER);
+    const bodyInput = resolveBodyInput(textParts, { bodyStdin, bodyFile }, stdin);
+    if (bodyInput.error) return { code: 1, ...(bodyInput.usage ? { usage: true } : {}), output: { ok: false, error: bodyInput.error, ...(bodyInput.path ? { path: bodyInput.path } : {}) } };
+    const cleanBody = stripSignature(bodyInput.text, OWNER);
     if (!channel || !ts || (!cleanBody && !planFile && !tableFile && !containerFile && !buttonsFile && !contextText)) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
     const planData = planFile ? readPlanFile(planFile) : null;
     if (planData?.error) return { code: 1, output: { ok: false, ...planData } };

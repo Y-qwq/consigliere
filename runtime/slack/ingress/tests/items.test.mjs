@@ -437,3 +437,47 @@ test('owner config: identity and signature come from config.json, invalid IDs ar
   assert.ok(owner.signaturePattern.test("done\n✦ a.b's consigliere"));
   assert.ok(!owner.signaturePattern.test("✦ AxB's Consigliere"), 'the dot in the name is literal');
 });
+
+test('revise moves awaiting_approval into in_progress while preserving the unapproved semi hard lock until approve', (t) => {
+  const f = fixture(t);
+  const item = f.add('80.1');
+  f.cli('outcome', String(item.id), 'semi', '--topic', 'merge PR #10', '--summary', 'propose merge');
+  const revising = f.store.revise(item.id, 'Owner 补充意见：cr 没问题就 approve');
+  assert.deepEqual([revising.outcome, revising.status, revising.approved_at, revising.remind_at], ['semi', 'in_progress', null, null]);
+  assert.ok(revising.lookback_at > f.clock.t, 'revise arms lookback while assistant works on feedback');
+  assert.deepEqual(f.store.dueReminders(), [], 'revising item does not trigger waiting reminder');
+
+  assert.throws(() => f.cli('close', String(item.id), '--evidence', 'bypass'), { code: 'NOT_APPROVED' });
+  assert.throws(() => f.cli('outcome', String(item.id), 'auto'), { code: 'NOT_APPROVED' });
+  assert.throws(() => f.cli('outcome', String(item.id), 'fyi'), { code: 'NOT_APPROVED' });
+  assert.throws(() => f.cli('dispatch', String(item.id), '--session', 'sub-1'), { code: 'NOT_APPROVED' });
+  assert.throws(() => f.cli('ask', String(item.id), '--question', 'q'), { code: 'NOT_APPROVED' });
+
+  const reProposed = f.cli('outcome', String(item.id), 'semi', '--summary', 'revised plan');
+  assert.equal(reProposed.item.status, 'awaiting_approval');
+  f.store.revise(item.id, 'cr 没问题就 approve');
+  const approved = f.cli('approve', String(item.id), '--note', 'Owner 补充意见：cr 没问题就 approve');
+  assert.equal(approved.item.status, 'in_progress');
+  assert.ok(approved.item.approved_at);
+  const closed = f.cli('close', String(item.id), '--evidence', 'CR PASS and approved');
+  assert.equal(closed.item.status, 'done');
+});
+
+test('item-cli stdin flags preserve backticks and special shell characters verbatim', (t) => {
+  const f = fixture(t);
+  const item = f.add('81.1');
+  const summary = '已派 `Code Review Gate`（子任务 `TASK-101`，`$HOME` / `#2045`）';
+  const out = runItemCli(['outcome', String(item.id), 'semi', '--topic', 'stdin-test', '--summary-stdin'], { baseDir: f.baseDir, now: () => f.clock.t, stdin: `${summary}\n` });
+  assert.equal(out.item.summary, summary);
+  assert.throws(() => runItemCli(['outcome', String(item.id), 'semi', '--summary', 'a', '--summary-stdin'], { baseDir: f.baseDir, now: () => f.clock.t, stdin: 'b' }), { code: 'USAGE' });
+
+  const approved = runItemCli(['approve', String(item.id), '--note-stdin'], { baseDir: f.baseDir, now: () => f.clock.t, stdin: 'Owner 原话：`cr 没问题就 approve`\n' });
+  assert.equal(approved.item.evidence, 'Owner 原话：`cr 没问题就 approve`');
+  const closed = runItemCli(['close', String(item.id), '--evidence-stdin'], { baseDir: f.baseDir, now: () => f.clock.t, stdin: '已完成 `#2045` 审查与 Approve\n' });
+  assert.equal(closed.item.evidence, '已完成 `#2045` 审查与 Approve');
+
+  const askItem = f.add('82.1');
+  f.cli('outcome', String(askItem.id), 'auto');
+  const asked = runItemCli(['ask', String(askItem.id), '--question-stdin'], { baseDir: f.baseDir, now: () => f.clock.t, stdin: '是否包含 `$VAR` 与 ``code``？\n' });
+  assert.equal(asked.item.question, '是否包含 `$VAR` 与 ``code``？');
+});

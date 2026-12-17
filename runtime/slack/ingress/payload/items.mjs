@@ -266,10 +266,14 @@ export function openItems(file, { now = () => Date.now() } = {}) {
     return item;
   }
 
-  // 记成半自动、还在等 Owner 确认的事，不能跳过确认直接开工或结掉。
+  // 记成半自动、还在等 Owner 确认（含 Owner 提补充意见后正在调整方案但尚未放行）的事，不能跳过确认直接开工或结掉。
   // 账本只认得 bot 自己记下的"半自动"；bot 一开始就记成自动的，这里拦不住。
+  function isUnapprovedSemi(item) {
+    return item.status === 'awaiting_approval' || (item.outcome === 'semi' && item.status === 'in_progress' && item.approved_at == null);
+  }
+
   function mustNotAwaitApproval(item) {
-    if (item.status === 'awaiting_approval') throw Object.assign(new Error('NOT_APPROVED'), { code: 'NOT_APPROVED' });
+    if (isUnapprovedSemi(item)) throw Object.assign(new Error('NOT_APPROVED'), { code: 'NOT_APPROVED' });
   }
 
   // 自动档只给公司成员。请求方身份是 bridge 查出来的，不经过 bot，所以账本可以自己把关：
@@ -432,11 +436,23 @@ export function openItems(file, { now = () => Date.now() } = {}) {
     },
 
     // Owner 在 bot 的聊天里说可以做之后，bot 记下他的确认再执行。
-    // 等确认的半自动事项、交给 Owner 处理的手动事项都可以这样放行；"半自动"本身只由内容决定。
+    // 等确认的半自动事项（含收到补充意见后正在调整中的未放行 semi）、交给 Owner 处理的手动事项都可以这样放行；"半自动"本身只由内容决定。
     approve(id, note = null) {
       const item = mustGet(id);
-      if (item.status !== 'awaiting_approval' && item.status !== 'awaiting_owner') throw Object.assign(new Error('NOT_AWAITING_APPROVAL'), { code: 'NOT_AWAITING_APPROVAL' });
+      const awaiting = item.status === 'awaiting_approval' || item.status === 'awaiting_owner' || isUnapprovedSemi(item);
+      if (!awaiting) throw Object.assign(new Error('NOT_AWAITING_APPROVAL'), { code: 'NOT_AWAITING_APPROVAL' });
       run("UPDATE items SET status = 'in_progress', approved_at = ?, evidence = COALESCE(?, evidence) WHERE id = ?", now(), note, item.id);
+      armLookback(item.id, null);
+      return get(item.id);
+    },
+
+    // Owner 在确认卡片提交了补充/修改意见（暂不放行）：事项先切入处理中，撤回卡片按钮、
+    // 同步 Slack 会话为 processing 并排好回头看；仍保留 outcome='semi' 与 approved_at=null，
+    // 审批硬锁继续生效（未经 approve 不能 close / outcome auto / send-item）。
+    revise(id, note = null) {
+      const item = mustGet(id);
+      if (item.status !== 'awaiting_approval') throw Object.assign(new Error('NOT_AWAITING_APPROVAL'), { code: 'NOT_AWAITING_APPROVAL' });
+      run("UPDATE items SET status = 'in_progress', remind_at = NULL, reminded = 0, evidence = COALESCE(?, evidence) WHERE id = ?", note, item.id);
       armLookback(item.id, null);
       return get(item.id);
     },

@@ -2022,3 +2022,56 @@ test('send-item supports top-level image attachments using conversations.history
   assert.ok(f.calls.some((c) => c.method === 'conversations.history' && c.body.channel === 'DFAKEPEER9'));
   assert.deepEqual(f.sentTs(), ['977.1']);
 });
+
+test('slack-cli --body-stdin and --body-file preserve backticks and special chars across send commands and enforce unapproved revise lock', async (t) => {
+  const f = fixture(t, {
+    bot: true,
+    ledger: { channelIdentity: 'bot' },
+    slack: (call) => {
+      if (call.method === 'conversations.open') return { ok: true, channel: { id: call.body.users === OWNER_ID ? 'DFAKEBOT01' : 'DFAKEPEER9' } };
+      if (call.method === 'conversations.info') return { ok: true, channel: { id: call.body.channel, is_im: false, is_mpim: false, name: 'eng-room' } };
+      if (call.method === 'users.info') return { ok: true, user: { id: call.body.user, team_id: 'TFAKETEAM1', real_name: 'Peer' } };
+      if (call.method === 'chat.postMessage') return { ok: true, ts: '980.1', channel: call.body.channel };
+      if (call.method === 'chat.update') return { ok: true, ts: call.body.ts, channel: call.body.channel };
+      return { ok: true };
+    },
+  });
+  const tricky = '已派 `Code Review Gate`（子任务 `TASK-101`，当前 `in_progress`）审查 `#2045`（`$PATH` 原样保留）';
+  const bodyFile = writeFile(f, 'msg.md', Buffer.from(`${tricky}\n`, 'utf8'));
+
+  const r1 = await runCli(['reply-item', String(f.item.id), '--body-stdin'], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now, stdin: `${tricky}\n` });
+  assert.equal(r1.code, 0);
+  assert.equal(bodyMarkdown(f.calls.filter((c) => c.method === 'chat.postMessage').at(-1).body), tricky);
+
+  const r2 = await runCli(['notify-item', String(f.item.id), '--body-file', bodyFile], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now });
+  assert.equal(r2.code, 0);
+  assert.ok(bodyMarkdown(f.calls.filter((c) => c.method === 'chat.postMessage').at(-1).body).includes(tricky));
+
+  const r3 = await runCli(['tell-owner', '--topic', 'CR 进度', '--body-stdin'], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now, stdin: tricky });
+  assert.equal(r3.code, 0);
+  assert.ok(bodyMarkdown(f.calls.filter((c) => c.method === 'chat.postMessage').at(-1).body).includes(tricky));
+
+  const r4 = await runCli(['update', 'CFAKECHAN1', '980.1', '--body-stdin'], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now, stdin: tricky });
+  assert.equal(r4.code, 0);
+  assert.equal(bodyMarkdown(f.calls.filter((c) => c.method === 'chat.update').at(-1).body), tricky);
+  const r5 = await runCli(['send', 'CFAKECHAN1', '-', '--body-file', bodyFile], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now });
+  assert.equal(r5.code, 0);
+  assert.equal(bodyMarkdown(f.calls.filter((c) => c.method === 'chat.postMessage').at(-1).body), tricky);
+
+  const conflict = await runCli(['reply-item', String(f.item.id), 'inline', '--body-stdin'], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now, stdin: 'x' });
+  assert.deepEqual([conflict.code, conflict.output.error], [1, 'USAGE']);
+  const missing = await runCli(['reply-item', String(f.item.id), '--body-file', path.join(f.baseDir, 'nope.md')], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now });
+  assert.deepEqual([missing.code, missing.output.error], [1, 'BODY_FILE_NOT_FOUND']);
+
+  const semi = f.withStore((store) => {
+    const it = store.record({ channel: 'DFAKEDM001', messageTs: '720.2', threadTs: '720.0', conversation: 'DFAKEDM001:720.0', requester: OWNER_ID, entry: 'self' }).item;
+    store.setOutcome(it.id, 'semi', { topic: '发消息', summary: '草稿' });
+    return store.revise(it.id, '先改一下');
+  });
+  const blocked = await runCli(['send-item', String(semi.id), '--to-user', 'UFAKEPEER01', '--body-stdin'], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now, stdin: tricky });
+  assert.deepEqual([blocked.code, blocked.output.error], [1, 'NOT_APPROVED']);
+  f.withStore((store) => store.approve(semi.id, '可以发'));
+  const sent = await runCli(['send-item', String(semi.id), '--to-user', 'UFAKEPEER01', '--body-stdin'], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now, stdin: tricky });
+  assert.equal(sent.code, 0);
+  assert.equal(bodyMarkdown(f.calls.filter((c) => c.method === 'chat.postMessage').at(-1).body), tricky);
+});
