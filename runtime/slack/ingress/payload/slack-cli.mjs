@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { openItems, readLedgerConfig, readOwnerConfig, addWorkMinutes } from './items.mjs';
 import { createOwnerChannel, findSecret, buildPlanBlock, buildContainerBlocks, buildLinkButtonsBlock, buildTableBlock, buildContextBlock, buildRichTextBlock, OWNER_CHANNEL, MARKDOWN_LIMIT, TOP_LEVEL_INLINE_LIMIT, TOP_LEVEL_INLINE_MAX_LINES, isLongForTopLevel } from './owner-channel.mjs';
@@ -7,14 +8,14 @@ import { createOwnerChannel, findSecret, buildPlanBlock, buildContainerBlocks, b
 const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const USAGE = `Usage: node slack-cli.mjs <command>
-  reply-item <item-id> [text...] [--body-stdin | --body-file <path>] [--image <path>]... [--rich-text] [--plan-file <json>] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [--as-owner | --to-owner [--summary <short summary>]]
-                                     reply in the thread of a ledger item; images go in the same message; --rich-text / --plan-file / --table-file / --container-file / --buttons-file / --context embed native Slack Block Kit blocks (bot replies only).
+  reply-item <item-id> [text...] [--body-stdin | --body-file <path>] [--image <path>]... [--file <path>]... [--rich-text] [--plan-file <json>] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [--as-owner | --to-owner [--summary <short summary>]]
+                                     reply in the thread of a ledger item; images/files go in the same message; --file is allowlisted and restricted to owner-initiated (self) or approved items; --rich-text / --plan-file / --table-file / --container-file / --buttons-file / --context embed native Slack Block Kit blocks (bot replies only).
                                      channels: by the bot when ledger.channelIdentity is "bot"; DMs: as the owner, signed.
                                      --body-stdin / --body-file: read Markdown body safely without shell quoting/backtick expansion
                                      --as-owner: as the owner this once, only when the owner said so
                                      --to-owner: not in the thread; the bot sends it to the owner in the bot's DM, when the owner asked for it privately;
                                                  bodies over 300 chars or 5 lines require --summary (posts summary at top level and full content in thread)
-  send-item <item-id> (--to-user <U…> | --to-channel <C…|G…> [--thread-ts <ts>]) [text...] [--body-stdin | --body-file <path>] [--image <path>]... [--rich-text] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [--as-owner]
+  send-item <item-id> (--to-user <U…> | --to-channel <C…|G…> [--thread-ts <ts>]) [text...] [--body-stdin | --body-file <path>] [--image <path>]... [--file <path>]... [--rich-text] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [--as-owner]
                                      send a cross-target message tied to an owner-initiated (self) or approved ledger item;
                                      --to-user: internal workspace member only, sent in 1:1 DM as owner (signed);
                                      --to-channel: internal channel only, sent as bot when ledger.channelIdentity is "bot" (or owner with --as-owner)
@@ -231,6 +232,171 @@ function readImages(paths) {
   return { images };
 }
 
+// 非图片文件附件白名单与安全校验：只放开常见办公/交付类型，叠加敏感路径/文件名拦截、文件头校验与内容（含 zip 内文本）密钥扫描。
+const FILE_LIMIT = 5;
+const FILE_MAX_BYTES = 20 * 1024 * 1024;
+const ZIP_MAX_ENTRIES = 500;
+const ZIP_MAX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024;
+const TEXT_FILE_EXTS = new Set(['.md', '.txt', '.csv', '.json', '.yaml', '.yml', '.html']);
+const ALLOWED_FILE_EXTS = new Set([...TEXT_FILE_EXTS, '.zip', '.pdf', '.xlsx', '.docx', '.mp4', '.mov']);
+const ZIP_TEXT_SCAN_EXTS = new Set([
+  ...TEXT_FILE_EXTS, '.htm', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.sh', '.bash', '.zsh',
+  '.rb', '.go', '.java', '.xml', '.toml', '.ini', '.conf', '.cfg', '.sql', '.css', '.scss', '.svg',
+  '.properties', '.gradle', '.tf', '.tfvars', '',
+]);
+const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.consigliere', '.assistant', '.config', '.docker']);
+const SENSITIVE_BASENAME_PATTERNS = [
+  /^\.env(?:\.|$)/i,
+  /^(?:secrets|credentials|auth|tokens)\.(?:json|yaml|yml|txt|env|ini|toml|conf)$/i,
+  /^id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/i,
+  /\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ovpn|netrc)$/i,
+  /^(?:\.npmrc|\.pypirc|\.netrc|\.git-credentials|shadow|passwd)$/i,
+];
+
+function isSensitivePathOrName(filePath, { checkTraversal = false } = {}) {
+  const normalized = String(filePath || '').replace(/\\/g, '/');
+  const segments = normalized.split('/').filter(Boolean);
+  if (checkTraversal && segments.includes('..')) return true;
+  for (const seg of segments.slice(0, -1)) {
+    if (SENSITIVE_DIR_SEGMENTS.has(seg.toLowerCase())) return true;
+  }
+  const base = segments[segments.length - 1] || '';
+  if (SENSITIVE_DIR_SEGMENTS.has(base.toLowerCase())) return true;
+  return SENSITIVE_BASENAME_PATTERNS.some((re) => re.test(base));
+}
+
+function validateFileMagic(ext, data) {
+  if (ext === '.zip') {
+    return data.length >= 4 && data[0] === 0x50 && data[1] === 0x4b && (
+      (data[2] === 0x03 && data[3] === 0x04) || (data[2] === 0x05 && data[3] === 0x06)
+    );
+  }
+  if (ext === '.xlsx' || ext === '.docx') {
+    return data.length >= 4 && data[0] === 0x50 && data[1] === 0x4b && data[2] === 0x03 && data[3] === 0x04;
+  }
+  if (ext === '.pdf') {
+    return data.length >= 5 && data.subarray(0, 5).toString('latin1') === '%PDF-';
+  }
+  if (ext === '.mp4' || ext === '.mov') {
+    return data.length >= 8 && ['ftyp', 'moov', 'mdat', 'wide', 'free'].includes(data.subarray(4, 8).toString('latin1'));
+  }
+  if (TEXT_FILE_EXTS.has(ext)) {
+    return !data.includes(0);
+  }
+  return false;
+}
+
+function inspectZip(data) {
+  if (data.length < 22) return { error: 'INVALID_FILE_FORMAT' };
+  const minEocd = Math.max(0, data.length - 65557);
+  let eocd = -1;
+  for (let i = data.length - 22; i >= minEocd; i--) {
+    if (data.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) return { error: 'INVALID_FILE_FORMAT' };
+  const totalEntries = data.readUInt16LE(eocd + 10);
+  const cdSize = data.readUInt32LE(eocd + 12);
+  const cdOffset = data.readUInt32LE(eocd + 16);
+  if (totalEntries > ZIP_MAX_ENTRIES) return { error: 'ZIP_TOO_MANY_ENTRIES', limit: ZIP_MAX_ENTRIES };
+  if (cdOffset + cdSize > data.length) return { error: 'INVALID_FILE_FORMAT' };
+
+  let pos = cdOffset;
+  let scannedBytes = 0;
+  for (let i = 0; i < totalEntries; i++) {
+    if (pos + 46 > data.length || data.readUInt32LE(pos) !== 0x02014b50) return { error: 'INVALID_FILE_FORMAT' };
+    const flags = data.readUInt16LE(pos + 8);
+    if (flags & 1) return { error: 'ZIP_ENCRYPTED_NOT_ALLOWED' };
+    const method = data.readUInt16LE(pos + 10);
+    const compSize = data.readUInt32LE(pos + 20);
+    const uncompSize = data.readUInt32LE(pos + 24);
+    const nameLen = data.readUInt16LE(pos + 28);
+    const extraLen = data.readUInt16LE(pos + 30);
+    const commentLen = data.readUInt16LE(pos + 32);
+    const localOffset = data.readUInt32LE(pos + 42);
+    if (pos + 46 + nameLen + extraLen + commentLen > data.length) return { error: 'INVALID_FILE_FORMAT' };
+    const entryName = data.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    if (entryName.endsWith('/')) continue;
+    if (isSensitivePathOrName(entryName, { checkTraversal: true })) {
+      return { error: 'SENSITIVE_FILE_BLOCKED', entry: entryName };
+    }
+    const nameSecret = findSecret(entryName);
+    if (nameSecret) return { error: 'SECRET_PATTERN', rule: nameSecret, entry: entryName };
+
+    const entryExt = path.extname(entryName).toLowerCase();
+    if (!ZIP_TEXT_SCAN_EXTS.has(entryExt)) continue;
+    if (scannedBytes + uncompSize > ZIP_MAX_UNCOMPRESSED_BYTES) {
+      return { error: 'ZIP_TOO_LARGE_TO_SCAN', limit: ZIP_MAX_UNCOMPRESSED_BYTES, entry: entryName };
+    }
+    if (localOffset + 30 > data.length || data.readUInt32LE(localOffset) !== 0x04034b50) {
+      return { error: 'INVALID_FILE_FORMAT' };
+    }
+    const localNameLen = data.readUInt16LE(localOffset + 26);
+    const localExtraLen = data.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart + compSize > data.length) return { error: 'INVALID_FILE_FORMAT' };
+    const compressed = data.subarray(dataStart, dataStart + compSize);
+    let raw;
+    if (method === 0) {
+      raw = compressed;
+    } else if (method === 8) {
+      try {
+        raw = zlib.inflateRawSync(compressed, { maxOutputLength: ZIP_MAX_UNCOMPRESSED_BYTES - scannedBytes });
+      } catch {
+        return { error: 'INVALID_FILE_FORMAT', entry: entryName };
+      }
+    } else {
+      return { error: 'INVALID_FILE_FORMAT', entry: entryName };
+    }
+    scannedBytes += raw.length;
+    if (!raw.includes(0)) {
+      const contentSecret = findSecret(raw.toString('utf8'));
+      if (contentSecret) return { error: 'SECRET_PATTERN', rule: contentSecret, entry: entryName };
+    }
+  }
+  return { ok: true };
+}
+
+// 读出并校验要附的非图片文件；有一个不合格，整条回复都不发。
+function readFiles(paths) {
+  if (paths.length > FILE_LIMIT) return { error: 'TOO_MANY_FILES', limit: FILE_LIMIT };
+  const files = [];
+  for (const file of paths) {
+    if (isSensitivePathOrName(file)) return { error: 'SENSITIVE_FILE_BLOCKED', path: file };
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      return { error: 'FILE_NOT_FOUND', path: file };
+    }
+    if (!stat.isFile()) return { error: 'FILE_NOT_FOUND', path: file };
+    let realPath = path.resolve(file);
+    try { realPath = fs.realpathSync(file); } catch {}
+    if (isSensitivePathOrName(realPath)) return { error: 'SENSITIVE_FILE_BLOCKED', path: file };
+    const name = path.basename(file);
+    const nameSecret = findSecret(name);
+    if (nameSecret) return { error: 'SECRET_PATTERN', rule: nameSecret, path: file };
+    const ext = path.extname(name).toLowerCase();
+    if (!ALLOWED_FILE_EXTS.has(ext)) return { error: 'FILE_TYPE_NOT_ALLOWED', path: file, ext };
+    if (stat.size > FILE_MAX_BYTES) return { error: 'FILE_TOO_LARGE', path: file, limit: FILE_MAX_BYTES };
+    const data = fs.readFileSync(file);
+    if (!validateFileMagic(ext, data)) return { error: 'INVALID_FILE_FORMAT', path: file, ext };
+    if (TEXT_FILE_EXTS.has(ext)) {
+      const contentSecret = findSecret(data.toString('utf8'));
+      if (contentSecret) return { error: 'SECRET_PATTERN', rule: contentSecret, path: file };
+    } else if (ext === '.zip') {
+      const zipCheck = inspectZip(data);
+      if (zipCheck.error) return { ...zipCheck, path: file };
+    }
+    files.push({ name, data });
+  }
+  return { files };
+}
+
 // 返回 { code, output }：output 打印成一行 JSON，code 是退出码。
 // 按事项的命令：0 成功，1 失败，2 因命中密钥格式没有发出。
 // 原有的 reply、send、react、unreact 沿用旧约定：Slack 拒绝时退出码仍是 0，结果看输出里的 ok；只有命中密钥格式时为 2。
@@ -430,7 +596,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   // Owner 要求私发给他：不回原 thread，由 bot 发到 bot 私聊，作为新的一条（Owner 2026-11-17：在频道里说"查一下并私发给我"）。
   // 正文偏长（>300 字或 >5 行）时必须传 --summary，主楼只发摘要，完整正文（及图片）发进该主楼的 thread，避免私聊刷屏。
   // 结掉时不再另外告诉 Owner：结果已经在他私聊里了。
-  async function replyToOwner(store, owner, item, body, images, { summary = null, richText = false, tableBlock = null, containerBlocks = null, buttonsBlock = null, contextBlock = null } = {}) {
+  async function replyToOwner(store, owner, item, body, images, { summary = null, richText = false, tableBlock = null, containerBlocks = null, buttonsBlock = null, contextBlock = null, files = [] } = {}) {
     if (!owner.enabled()) return { code: 1, output: { ok: false, error: 'OWNER_CHANNEL_OFF', item_id: item.id } };
     const cleanSummary = summary ? summary.trim() : null;
     if (cleanSummary && cleanSummary.length > 1000) return { code: 1, output: { ok: false, error: 'SUMMARY_TOO_LONG', limit: 1000, item_id: item.id } };
@@ -441,8 +607,9 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     let channel = null, ts = null, shared = null, detailTs = null;
 
     const extraBlocks = [...(tableBlock ? [tableBlock] : []), ...(containerBlocks || []), ...(buttonsBlock ? [buttonsBlock] : []), ...(contextBlock ? [contextBlock] : [])];
-    if (images.length) {
-      const upload = await stageImages(images, BOT_TOKEN);
+    const attachments = [...images, ...files];
+    if (attachments.length) {
+      const upload = await stageImages(attachments, BOT_TOKEN);
       if (upload.error) return { code: 1, output: { ok: false, error: upload.error, item_id: item.id } };
       const ch = await owner.channel();
       if (!ch) return { code: 1, output: { ok: false, error: 'OWNER_CHANNEL_UNAVAILABLE', item_id: item.id } };
@@ -497,10 +664,11 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       }
     }
 
-    const imageResult = shared ? (shared.ok ? { ok: true, count: images.length } : { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' }) : undefined;
+    const imageResult = (shared && images.length) ? (shared.ok ? { ok: true, count: images.length } : { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' }) : undefined;
+    const fileResult = (shared && files.length) ? (shared.ok ? { ok: true, count: files.length } : { ok: false, error: shared.error || 'FILE_SHARE_FAILED' }) : undefined;
     if (!channel) {
       const res = await owner.sendPrivately(item, body, { summary: cleanSummary, extraBlocks: extraBlocks.length ? extraBlocks : null, richText });
-      if (!res.sent) return { code: 1, output: { ok: false, error: res.reason, item_id: item.id, ...(imageResult ? { images: imageResult } : {}) } };
+      if (!res.sent) return { code: 1, output: { ok: false, error: res.reason, item_id: item.id, ...(imageResult ? { images: imageResult } : {}), ...(fileResult ? { files: fileResult } : {}) } };
       ({ channel, ts } = res);
       if (res.detailTs?.length) detailTs = res.detailTs;
       if (res.detailError) {
@@ -514,6 +682,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       ok: true, ts, channel, item_id: item.id, as: 'bot', to: 'owner',
       ...(detailTs?.length ? { detail_ts: detailTs } : {}),
       ...(imageResult ? { images: imageResult } : {}),
+      ...(fileResult ? { files: fileResult } : {}),
       ...(richText ? { rich_text: true } : {}),
       ...(tableBlock ? { table: true } : {}),
       ...(containerBlocks?.length ? { container: true } : {}),
@@ -543,7 +712,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
 
   if (action === 'reply-item') {
     const [id, ...rest] = args;
-    const textParts = [], imagePaths = [];
+    const textParts = [], imagePaths = [], filePaths = [];
     let asOwner = false, toOwner = false, richText = false, bodyStdin = false, bodyFile = null, summary = null, planFile = null, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--as-owner') asOwner = true;
@@ -571,6 +740,9 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       } else if (rest[i] === '--context') {
         if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         contextText = rest[++i];
+      } else if (rest[i] === '--file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        filePaths.push(rest[++i]);
       } else if (rest[i] !== '--image') textParts.push(rest[i]);
       else if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
       else imagePaths.push(rest[++i]);
@@ -595,19 +767,25 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       const owner = ownerFor(store);
       // Slack 对一条 Markdown 正文的上限是 12,000 字符；普通回复不截断，交回给助理拆成几条；--to-owner 会自动按段沉进 thread。
       if (!toOwner && body.length > MARKDOWN_LIMIT - 200) return { code: 1, output: { ok: false, error: 'BODY_TOO_LONG', limit: MARKDOWN_LIMIT - 200, item_id: item.id } };
+      if (filePaths.length && item.entry !== 'self' && item.approved_at == null) {
+        return { code: 1, output: { ok: false, error: 'FILE_REQUIRES_OWNER_AUTH', item_id: item.id } };
+      }
       const read = readImages(imagePaths);
       if (read.error) return { code: 1, output: { ok: false, ...read, item_id: item.id } };
-      if (rule) {
+      const readF = readFiles(filePaths);
+      const effectiveRule = rule || (readF.error === 'SECRET_PATTERN' ? readF.rule : null);
+      if (effectiveRule) {
         // 命中密钥或凭据格式：不发出，这件事转给 Owner 本人处理，并经 bot 私聊告诉他。
         const config = readLedgerConfig(CONFIG_FILE);
-        const handed = store.handToOwner(item.id, `reply withheld: ${rule}`, addWorkMinutes(now(), config.remindAfterMinutes, config.workHours));
+        const handed = store.handToOwner(item.id, `reply withheld: ${effectiveRule}`, addWorkMinutes(now(), config.remindAfterMinutes, config.workHours));
         const sent = await owner.notifyItem(handed, 'withheld');
         const notice = noticeOf(sent);
         await owner.refreshHead(handed, { skipTs: sent.ts ?? null });
-        return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule, item_id: item.id, handed_to_owner: true, notice } };
+        return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule: effectiveRule, ...(readF.path ? { path: readF.path } : {}), ...(readF.entry ? { entry: readF.entry } : {}), item_id: item.id, handed_to_owner: true, notice } };
       }
+      if (readF.error) return { code: 1, output: { ok: false, ...readF, item_id: item.id } };
       if (toOwner) {
-        const res = await replyToOwner(store, owner, item, body, read.images, { summary, richText, tableBlock: tableData?.block || null, containerBlocks: containerData?.blocks || null, buttonsBlock: buttonsData?.block || null, contextBlock: contextData?.block || null });
+        const res = await replyToOwner(store, owner, item, body, read.images, { summary, richText, tableBlock: tableData?.block || null, containerBlocks: containerData?.blocks || null, buttonsBlock: buttonsData?.block || null, contextBlock: contextData?.block || null, files: readF.files });
         if (res.code === 0 && planData) await owner.setItemPlan(item, planData.plan);
         return res;
       }
@@ -622,15 +800,16 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       if (contextData && usingOwner) return { code: 1, output: { ok: false, error: 'CONTEXT_REQUIRES_BOT', item_id: item.id } };
       if (richText && usingOwner) return { code: 1, output: { ok: false, error: 'RICH_TEXT_REQUIRES_BOT', item_id: item.id } };
       const token = usingOwner ? TOKEN : BOT_TOKEN;
+      const allAttachments = [...read.images, ...readF.files];
       let staged = [];
-      if (read.images.length) {
-        const upload = await stageImages(read.images, token);
+      if (allAttachments.length) {
+        const upload = await stageImages(allAttachments, token);
         if (upload.error) return { code: 1, output: { ok: false, error: upload.error, item_id: item.id } };
         staged = upload.staged;
       }
-      let channel = null, ts = null, images;
+      let channel = null, ts = null, images, files;
       const signature = signatureFor(SIGNATURES, item, { asOwner });
-      // 有图片时，正文和图片作为同一条消息发出，图片不再单独成一条只有助理标识的消息（Owner 2026-11-16）。
+      // 有图片或文件时，正文和附件作为同一条消息发出，不再单独成一条只有助理标识的消息（Owner 2026-11-16）。
       // 以 Owner 的账号发时带上助理标识的小字，bridge 凭它认出这是助理发的；bot 发的不加。
       const botBlocks = () => {
         const arr = [];
@@ -651,19 +830,21 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
             files: JSON.stringify(staged), channel_id: item.channel, thread_ts: item.thread_ts, blocks: JSON.stringify(blocks),
           }, token);
         } catch {
-          shared = { ok: false, error: 'IMAGE_SHARE_FAILED' };
+          shared = { ok: false, error: readF.files.length && !read.images.length ? 'FILE_SHARE_FAILED' : 'IMAGE_SHARE_FAILED' };
         }
         if (shared.ok) {
           channel = item.channel;
           ts = await findShareTs(item.channel, item.thread_ts, staged[0].id);
           if (ts && usingOwner) recordSentTs(ts);
-          images = { ok: true, count: staged.length };
+          if (read.images.length) images = { ok: true, count: read.images.length };
+          if (readF.files.length) files = { ok: true, count: readF.files.length };
         } else {
-          // 图文一起发不出去：只发文字，输出里写明图片没发出。
-          images = { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' };
+          // 附件合并发不出去：只发文字，输出里写明附件没发出。
+          if (read.images.length) images = { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' };
+          if (readF.files.length) files = { ok: false, error: shared.error || 'FILE_SHARE_FAILED' };
         }
       }
-      const failed = (error) => ({ code: 1, output: { ok: false, error, item_id: item.id, ...(images ? { images } : {}) } });
+      const failed = (error) => ({ code: 1, output: { ok: false, error, item_id: item.id, ...(images ? { images } : {}), ...(files ? { files } : {}) } });
       if (!channel) {
         if (speaker === 'bot_dm') {
           // bot 私聊里交办的事由 bot 回复；发消息的就是助理，不加助理标识。
@@ -681,7 +862,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
         } else {
           const payload = { ...signedPayload(item.channel, body, signature), thread_ts: item.thread_ts, unfurl_links: false };
           const res = await slackApi('chat.postMessage', payload);
-          if (!res.ok || !res.ts) return { code: 1, output: { ok: false, error: res.error || 'SLACK_POST_FAILED', item_id: item.id, ...(images ? { images } : {}) } };
+          if (!res.ok || !res.ts) return { code: 1, output: { ok: false, error: res.error || 'SLACK_POST_FAILED', item_id: item.id, ...(images ? { images } : {}), ...(files ? { files } : {}) } };
           recordSentTs(res.ts);
           channel = res.channel || item.channel;
           ts = res.ts;
@@ -690,7 +871,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       store.recordReply(item.id, channel, ts, usingOwner ? 'owner' : 'bot');
       const open = store.stillOpen(item);
       return { code: 0, output: {
-        ok: true, ts, channel, item_id: item.id, as: usingOwner ? 'owner' : 'bot', ...(images ? { images } : {}), ...(richText ? { rich_text: true } : {}), ...(planData ? { plan: true } : {}), ...(tableData ? { table: true } : {}), ...(containerData ? { container: true } : {}), ...(buttonsData ? { buttons: true } : {}), ...(contextData ? { context: true } : {}),
+        ok: true, ts, channel, item_id: item.id, as: usingOwner ? 'owner' : 'bot', ...(images ? { images } : {}), ...(files ? { files } : {}), ...(richText ? { rich_text: true } : {}), ...(planData ? { plan: true } : {}), ...(tableData ? { table: true } : {}), ...(containerData ? { container: true } : {}), ...(buttonsData ? { buttons: true } : {}), ...(contextData ? { context: true } : {}),
         still_open: { conversation: open.conversation.map((i) => i.id), batch: open.batch.map((i) => i.id) },
       } };
     });
@@ -700,7 +881,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   // 并验证接收方是同 workspace 内部成员 / 非外部共享频道，照常走密钥扫描与双签名。
   if (action === 'send-item') {
     const [id, ...rest] = args;
-    const textParts = [], imagePaths = [];
+    const textParts = [], imagePaths = [], filePaths = [];
     let toUser = null, toChannel = null, threadTs = null, asOwner = false, richText = false, bodyStdin = false, bodyFile = null, tableFile = null, containerFile = null, buttonsFile = null, contextText = null;
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--as-owner') asOwner = true;
@@ -730,6 +911,9 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       } else if (rest[i] === '--context') {
         if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         contextText = rest[++i];
+      } else if (rest[i] === '--file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        filePaths.push(rest[++i]);
       } else if (rest[i] !== '--image') textParts.push(rest[i]);
       else if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
       else imagePaths.push(rest[++i]);
@@ -749,7 +933,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     const contextData = contextText !== null ? buildContextBlock(contextText) : null;
     if (contextData?.error) return { code: 1, output: { ok: false, ...contextData } };
     const body = stripSignature(bodyInput.text, OWNER);
-    if (!body && !tableData && !containerData && !buttonsData && !contextData && !imagePaths.length) {
+    if (!body && !tableData && !containerData && !buttonsData && !contextData && !imagePaths.length && !filePaths.length) {
       return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
     }
     return withItem(id, async (store, item) => {
@@ -767,17 +951,20 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       }
       const read = readImages(imagePaths);
       if (read.error) return { code: 1, output: { ok: false, ...read, item_id: item.id } };
+      const readF = readFiles(filePaths);
       const scanText = [body, tableData?.textForSecretScan, containerData?.textForSecretScan, buttonsData?.textForSecretScan, contextData?.textForSecretScan].filter(Boolean).join('\n');
       const rule = findSecret(scanText);
+      const effectiveRule = rule || (readF.error === 'SECRET_PATTERN' ? readF.rule : null);
       const owner = ownerFor(store);
-      if (rule) {
+      if (effectiveRule) {
         const config = readLedgerConfig(CONFIG_FILE);
-        const handed = store.handToOwner(item.id, `reply withheld: ${rule}`, addWorkMinutes(now(), config.remindAfterMinutes, config.workHours));
+        const handed = store.handToOwner(item.id, `reply withheld: ${effectiveRule}`, addWorkMinutes(now(), config.remindAfterMinutes, config.workHours));
         const sent = await owner.notifyItem(handed, 'withheld');
         const notice = noticeOf(sent);
         await owner.refreshHead(handed, { skipTs: sent.ts ?? null });
-        return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule, item_id: item.id, handed_to_owner: true, notice } };
+        return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule: effectiveRule, ...(readF.path ? { path: readF.path } : {}), ...(readF.entry ? { entry: readF.entry } : {}), item_id: item.id, handed_to_owner: true, notice } };
       }
+      if (readF.error) return { code: 1, output: { ok: false, ...readF, item_id: item.id } };
 
       let targetChannel = null, speaker = null;
       if (toUser) {
@@ -812,9 +999,10 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
 
       const usingOwner = speaker === 'owner';
       const token = usingOwner ? TOKEN : BOT_TOKEN;
+      const allAttachments = [...read.images, ...readF.files];
       let staged = [];
-      if (read.images.length) {
-        const upload = await stageImages(read.images, token);
+      if (allAttachments.length) {
+        const upload = await stageImages(allAttachments, token);
         if (upload.error) return { code: 1, output: { ok: false, error: upload.error, item_id: item.id } };
         staged = upload.staged;
       }
@@ -830,7 +1018,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
         return arr;
       };
       const fallback = body || tableData?.headerSummary || containerData?.title || buttonsData?.firstText || contextText || '';
-      let channel = null, ts = null, images;
+      let channel = null, ts = null, images, files;
       if (staged.length) {
         const blocks = usingOwner ? signedPayload(targetChannel, body, signature).blocks : botBlocks();
         let shared;
@@ -841,15 +1029,17 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
             blocks: JSON.stringify(blocks),
           }, token);
         } catch {
-          shared = { ok: false, error: 'IMAGE_SHARE_FAILED' };
+          shared = { ok: false, error: readF.files.length && !read.images.length ? 'FILE_SHARE_FAILED' : 'IMAGE_SHARE_FAILED' };
         }
         if (shared.ok) {
           channel = targetChannel;
           ts = await findShareTs(targetChannel, cleanThreadTs, staged[0].id);
           if (ts && usingOwner) recordSentTs(ts);
-          images = { ok: true, count: staged.length };
+          if (read.images.length) images = { ok: true, count: read.images.length };
+          if (readF.files.length) files = { ok: true, count: readF.files.length };
         } else {
-          images = { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' };
+          if (read.images.length) images = { ok: false, error: shared.error || 'IMAGE_SHARE_FAILED' };
+          if (readF.files.length) files = { ok: false, error: shared.error || 'FILE_SHARE_FAILED' };
         }
       }
       if (!channel) {
@@ -859,7 +1049,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
             ...(cleanThreadTs ? { thread_ts: cleanThreadTs } : {}), unfurl_links: false,
           });
           if (!res.ok || !res.ts) {
-            return { code: 1, output: { ok: false, error: botRefused(res.error) || 'SLACK_POST_FAILED', item_id: item.id, ...(images ? { images } : {}) } };
+            return { code: 1, output: { ok: false, error: botRefused(res.error) || 'SLACK_POST_FAILED', item_id: item.id, ...(images ? { images } : {}), ...(files ? { files } : {}) } };
           }
           channel = res.channel || targetChannel;
           ts = res.ts;
@@ -867,7 +1057,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
           const payload = { ...signedPayload(targetChannel, body, signature), ...(cleanThreadTs ? { thread_ts: cleanThreadTs } : {}), unfurl_links: false };
           const res = await slackApi('chat.postMessage', payload);
           if (!res.ok || !res.ts) {
-            return { code: 1, output: { ok: false, error: res.error || 'SLACK_POST_FAILED', item_id: item.id, ...(images ? { images } : {}) } };
+            return { code: 1, output: { ok: false, error: res.error || 'SLACK_POST_FAILED', item_id: item.id, ...(images ? { images } : {}), ...(files ? { files } : {}) } };
           }
           recordSentTs(res.ts);
           channel = res.channel || targetChannel;
@@ -880,7 +1070,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       return { code: 0, output: {
         ok: true, ts, channel, item_id: item.id, as: usingOwner ? 'owner' : 'bot', to: toUser ? 'user' : 'channel', target: toUser || toChannel,
         ...(cleanThreadTs ? { thread_ts: cleanThreadTs } : {}),
-        ...(images ? { images } : {}), ...(richText ? { rich_text: true } : {}), ...(tableData ? { table: true } : {}), ...(containerData ? { container: true } : {}), ...(buttonsData ? { buttons: true } : {}), ...(contextData ? { context: true } : {}),
+        ...(images ? { images } : {}), ...(files ? { files } : {}), ...(richText ? { rich_text: true } : {}), ...(tableData ? { table: true } : {}), ...(containerData ? { container: true } : {}), ...(buttonsData ? { buttons: true } : {}), ...(contextData ? { context: true } : {}),
         still_open: { conversation: open.conversation.map((i) => i.id), batch: open.batch.map((i) => i.id) },
       } };
     });

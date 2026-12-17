@@ -1,5 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import zlib from 'node:zlib';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -2074,4 +2075,136 @@ test('slack-cli --body-stdin and --body-file preserve backticks and special char
   const sent = await runCli(['send-item', String(semi.id), '--to-user', 'UFAKEPEER01', '--body-stdin'], { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now, stdin: tricky });
   assert.equal(sent.code, 0);
   assert.equal(bodyMarkdown(f.calls.filter((c) => c.method === 'chat.postMessage').at(-1).body), tricky);
+});
+
+function buildZip(entries) {
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+  for (const { name, data, deflate = false, encrypted = false } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const raw = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+    const body = deflate ? zlib.deflateRawSync(raw) : raw;
+    const method = deflate ? 8 : 0;
+    const flags = encrypted ? 1 : 0;
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(flags, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(body.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, 30);
+    localParts.push(local, body);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(flags, 8);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(body.length, 20);
+    cd.writeUInt32LE(raw.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+    cdParts.push(cd);
+    offset += local.length + body.length;
+  }
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+test('reply-item and send-item --file enforces owner auth, allowlist, magic headers, sensitive paths, and secret scanning including zip contents', async (t) => {
+  const f = fixture(t, {
+    bot: true,
+    ledger: { channelIdentity: 'bot' },
+    slack: fileSlack((call) => {
+      if (call.method === 'users.info') return { ok: true, user: { id: call.body.user, team_id: 'TFAKETEAM1', real_name: 'Peer' } };
+      if (call.method === 'conversations.info') return { ok: true, channel: { id: call.body.channel, is_im: false, is_mpim: false, name: 'eng-room' } };
+      if (call.method === 'conversations.open') return { ok: true, channel: { id: call.body.users === OWNER_ID ? 'DFAKEBOT01' : 'DFAKEPEER9' } };
+      if (call.method === 'conversations.replies') return { ok: true, messages: [{ ts: '991.1', files: [{ id: 'FFAKEFILE1' }] }] };
+      if (call.method === 'conversations.history') return { ok: true, messages: [{ ts: '992.1', files: [{ id: 'FFAKEFILE1' }] }] };
+      return { ok: true };
+    }),
+  });
+
+  const cleanZip = writeFile(f, 'skill-bundle.zip', buildZip([
+    { name: 'sample-skill/SKILL.md', data: '# Sample Skill\nClean doc', deflate: true },
+    { name: 'sample-skill/scripts/run.py', data: 'print("ok")\n', deflate: false },
+  ]));
+  const cleanMd = writeFile(f, 'report.md', Buffer.from('# Report\nAll clear.\n', 'utf8'));
+  const cleanPdf = writeFile(f, 'spec.pdf', Buffer.from('%PDF-1.7\n1 0 obj\n', 'latin1'));
+  const cleanMp4 = writeFile(f, 'demo.mp4', Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from('ftypisom', 'latin1')]));
+  const fakeZip = writeFile(f, 'fake.zip', Buffer.from('not a real zip file', 'utf8'));
+  const badExt = writeFile(f, 'script.sh', Buffer.from('#!/bin/sh\necho hi\n', 'utf8'));
+  const secretToken = ['xoxb', '123456789012', '123456789012', 'abcdefghijklmnop'].join('-');
+  const leakyTxt = writeFile(f, 'notes.txt', Buffer.from(`token=${secretToken}\n`, 'utf8'));
+  const leakyZip = writeFile(f, 'leaky.zip', buildZip([
+    { name: 'pkg/config.json', data: JSON.stringify({ token: secretToken }), deflate: true },
+  ]));
+  const envZip = writeFile(f, 'has-env.zip', buildZip([
+    { name: 'pkg/.env.local', data: 'FOO=bar\n', deflate: true },
+  ]));
+  const traversalZip = writeFile(f, 'traversal.zip', buildZip([
+    { name: '../outside.txt', data: 'hi\n', deflate: false },
+  ]));
+  const encryptedZip = writeFile(f, 'encrypted.zip', buildZip([
+    { name: 'secret.txt', data: 'hi\n', encrypted: true },
+  ]));
+  const sensitiveDir = path.join(f.baseDir, '.ssh');
+  fs.mkdirSync(sensitiveDir, { recursive: true });
+  const sshNote = path.join(sensitiveDir, 'note.md');
+  fs.writeFileSync(sshNote, 'hello');
+
+  // 非 owner 交办且未批准：禁止 --file
+  const peerBlocked = await f.cli('reply-item', String(f.item.id), '附上压缩包', '--file', cleanZip);
+  assert.deepEqual([peerBlocked.code, peerBlocked.output.error], [1, 'FILE_REQUIRES_OWNER_AUTH']);
+
+  // 经 owner 批准后允许 --file
+  f.withStore((store) => {
+    store.setOutcome(f.item.id, 'semi', { topic: '发文档和录屏', summary: '需要发给同事' });
+    store.approve(f.item.id, '可以发');
+  });
+  const approvedOk = await f.cli('reply-item', String(f.item.id), '附上文档和录屏', '--file', cleanMd, '--file', cleanPdf, '--file', cleanMp4);
+  assert.equal(approvedOk.code, 0);
+  assert.deepEqual(approvedOk.output.files, { ok: true, count: 3 });
+
+  // owner 本人交办（self）允许 --file（含 zip 与 send-item）
+  const selfItem = f.withStore((store) => store.record({
+    channel: 'DFAKEDM001', messageTs: '730.2', threadTs: '730.0', conversation: 'DFAKEDM001:730.0', requester: OWNER_ID, entry: 'self',
+  }).item);
+  const selfZipOk = await f.cli('reply-item', String(selfItem.id), '最新 skill 包', '--file', cleanZip);
+  assert.equal(selfZipOk.code, 0);
+  assert.deepEqual(selfZipOk.output.files, { ok: true, count: 1 });
+
+  const sendZipOk = await f.cli('send-item', String(selfItem.id), '--to-user', 'UFAKEPEER01', '给你最新包', '--file', cleanZip);
+  assert.equal(sendZipOk.code, 0);
+  assert.deepEqual(sendZipOk.output.files, { ok: true, count: 1 });
+
+  // 白名单、文件头、敏感路径与 zip 安全校验
+  assert.equal((await f.cli('reply-item', String(selfItem.id), 'x', '--file', badExt)).output.error, 'FILE_TYPE_NOT_ALLOWED');
+  assert.equal((await f.cli('reply-item', String(selfItem.id), 'x', '--file', fakeZip)).output.error, 'INVALID_FILE_FORMAT');
+  assert.equal((await f.cli('reply-item', String(selfItem.id), 'x', '--file', sshNote)).output.error, 'SENSITIVE_FILE_BLOCKED');
+  assert.equal((await f.cli('reply-item', String(selfItem.id), 'x', '--file', envZip)).output.error, 'SENSITIVE_FILE_BLOCKED');
+  assert.equal((await f.cli('reply-item', String(selfItem.id), 'x', '--file', traversalZip)).output.error, 'SENSITIVE_FILE_BLOCKED');
+  assert.equal((await f.cli('reply-item', String(selfItem.id), 'x', '--file', encryptedZip)).output.error, 'ZIP_ENCRYPTED_NOT_ALLOWED');
+
+  // 文本与 zip 内含密钥命中 SECRET_PATTERN（code 2，转交 owner）
+  const txtLeak = await f.cli('reply-item', String(selfItem.id), 'x', '--file', leakyTxt);
+  assert.deepEqual([txtLeak.code, txtLeak.output.error, txtLeak.output.handed_to_owner], [2, 'SECRET_PATTERN', true]);
+
+  const selfItem2 = f.withStore((store) => store.record({
+    channel: 'DFAKEDM001', messageTs: '731.2', threadTs: '731.0', conversation: 'DFAKEDM001:731.0', requester: OWNER_ID, entry: 'self',
+  }).item);
+  const zipLeak = await f.cli('reply-item', String(selfItem2.id), 'x', '--file', leakyZip);
+  assert.deepEqual([zipLeak.code, zipLeak.output.error, zipLeak.output.entry, zipLeak.output.handed_to_owner], [2, 'SECRET_PATTERN', 'pkg/config.json', true]);
 });
