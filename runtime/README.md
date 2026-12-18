@@ -7,7 +7,7 @@
 - [SPEC.md](SPEC.md)：产品定位、四档分流、安全红线与控制面体验规范
 - [slack/ingress/LEDGER.md](slack/ingress/LEDGER.md)：账本状态机、`bridge.mjs` / `item-cli.mjs` / `slack-cli.mjs` / `guard-cli.mjs` 契约
 - [slack/ingress/payload/](slack/ingress/payload/)：可安装至本机运行目录的全部 `.mjs` 脚本（Node 24+，零外部 npm 依赖，使用内置 `node:sqlite`）
-- [slack/ingress/tests/](slack/ingress/tests/)：全隔离离线测试套件（145 项）
+- [slack/ingress/tests/](slack/ingress/tests/)：全隔离离线测试套件（166 项）
 - [multica/](multica/)：通用 Multica Skill 模板、主脑与三类子 Worker 指令模板及 Guard 说明
 - [templates/](templates/)：本机 `config.json` 与 `.env` 占位符模板
 - [tools/](tools/)：`secret_scan.py`（凭据扫描）与 `test_offline.py`（隔离离线验证）

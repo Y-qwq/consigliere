@@ -226,3 +226,19 @@ node ~/.consigliere/slack-bridge/guard-cli.mjs check
 
 ### 附：Brain 记忆积累后的回归评测
 - 新实例前期保持 `brain/system/checks/recall.yaml` 为空即可；使用一段时间后，可参照 [brain/examples/checks/](brain/examples/checks/README.md) 中的 `recall.example.yaml` 与 `qa-bank.example.json` 逐步沉淀你自己的检索与问答回归题库。
+
+---
+
+## 可选扩展 · 飞书会议自动总结触发器（`feishuMeeting`）
+
+如果日常使用飞书视频会议并开启智能纪要或妙记，可在 L2 的 `bridge.mjs` 中按需启用 `feishu-meeting.mjs`：
+
+- **双层触发**：实时层通过 `lark-cli event consume --as user` 长连接监听 `vc.note.generated_v1`（智能纪要生成）与 `minutes.minute.generated_v1`（妙记生成）；兜底层在启动、每 30 分钟及 Mac 休眠唤醒后用 `vc +search` + `vc +detail` 补扫近 1 天有产物的会议，按 `meeting_id` 跨源去重。
+- **首次基线**：首次无状态文件启动时，自动跳过已有产物的历史会议（不补发刷屏），但正在进行中尚未出产物的会议不跳过。
+- **启用方式**：
+  1. 本机安装并登录 `lark-cli`（user 身份授予 `vc:note:read`、`minutes:minutes.basic:read`、`minutes:minutes.artifacts:read`、`vc:meeting.search:read` 等 scope）。
+  2. 将 `runtime/slack/ingress/payload/feishu-meeting.mjs` 随 `bridge.mjs` 安装到本机运行目录，在 `config.json` 中设置 `feishuMeeting.enabled = true`，并将 `feishuMeeting.larkCli` 填为 `lark-cli` 的绝对路径（`feishu-meeting.mjs` 会自动将当前 `node` 与 `larkCli` 所在目录拼入子进程 `PATH`，适配 `launchd` 环境），然后重启 Bridge LaunchAgent。
+- **飞书事件订阅的 3 个常见注意点**：
+  1. **用户身份事件（User Events）**：`vc.note.generated_v1` 与 `minutes.minute.generated_v1` 均属于用户身份事件，而非默认的应用身份（tenant）事件。在飞书开放平台「事件与回调 → 事件配置 → 添加事件」中需切换到**用户身份**页签才能搜到；更省事的做法是先跑一次 `lark-cli event consume <EventKey> --as user --timeout 2s`，直接打开返回 `hint` 里的一键开通链接。
+  2. **审批发布后存在传播延迟（实测可达 30 分钟以上）**：即使开放平台已审批通过、自动发布完成，或重开一键链接已显示「配置成功」，`lark-cli event consume` 仍可能继续报 `failed_precondition` 一段时间（实测出现过约 35 分钟后才自动变通的情况）。无需反复重启 Bridge：`feishu-meeting.mjs` 会按指数退避（最长每 120s）自动重连，飞书侧生效后即自动接入；在此期间，兜底轮询层（`vc +search` + `vc +detail`）不受事件订阅影响，已经可以正常工作。
+  3. **多事件核对**：可用 `lark-cli event status --json` 查看当前实际连上的 consumer；若某条事件超过 1 小时仍持续 `failed_precondition`，到开放平台「版本管理与发布」核对该事件是否已包含在最新已发布版本中，必要时新建版本补发。
