@@ -34,6 +34,7 @@ BRAIN_SYNC_FILES = [
 
 RUNTIME_SYNC_MAP = [
     ('slack/ingress/payload/bridge.mjs', 'runtime/slack/ingress/payload/bridge.mjs'),
+    ('slack/ingress/payload/feishu-meeting.mjs', 'runtime/slack/ingress/payload/feishu-meeting.mjs'),
     ('slack/ingress/payload/guard-cli.mjs', 'runtime/slack/ingress/payload/guard-cli.mjs'),
     ('slack/ingress/payload/guard.mjs', 'runtime/slack/ingress/payload/guard.mjs'),
     ('slack/ingress/payload/item-cli.mjs', 'runtime/slack/ingress/payload/item-cli.mjs'),
@@ -41,6 +42,7 @@ RUNTIME_SYNC_MAP = [
     ('slack/ingress/payload/multica.mjs', 'runtime/slack/ingress/payload/multica.mjs'),
     ('slack/ingress/payload/owner-channel.mjs', 'runtime/slack/ingress/payload/owner-channel.mjs'),
     ('slack/ingress/payload/slack-cli.mjs', 'runtime/slack/ingress/payload/slack-cli.mjs'),
+    ('slack/ingress/tests/feishu-meeting.test.mjs', 'runtime/slack/ingress/tests/feishu-meeting.test.mjs'),
     ('slack/ingress/tests/guard.test.mjs', 'runtime/slack/ingress/tests/guard.test.mjs'),
     ('slack/ingress/tests/items.test.mjs', 'runtime/slack/ingress/tests/items.test.mjs'),
     ('slack/ingress/tests/ledger.test.mjs', 'runtime/slack/ingress/tests/ledger.test.mjs'),

@@ -5,6 +5,7 @@ import { readMulticaConfig, createMultica, spawnCli } from './multica.mjs';
 import { openItems, readLedgerConfig, readOwnerConfig, addWorkMinutes, briefDueDate, isWorkTime, localParts } from './items.mjs';
 import { createOwnerChannel, findSecret, OWNER_CHANNEL } from './owner-channel.mjs';
 import { createGuard } from './guard.mjs';
+import { readFeishuMeetingConfig, createFeishuMeetingWatcher } from './feishu-meeting.mjs';
 
 const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 // Runtime state is created only by the entrypoint or an explicitly injected test.
@@ -1167,6 +1168,9 @@ async function connectLoop() {
         // Detect sleep/wake time jump (>45s gap on a 20s interval) or prolonged silence (>120s)
         if (now - lastTick > 45000 || now - lastActivity > 300000) {
           console.log('[bridge] Sleep/wake or stale connection detected, forcing reconnect...');
+          if (now - lastTick > 45000 && feishuMeetingWatcher) {
+            feishuMeetingWatcher.pollOnce({ seedIfFresh: false }).catch(() => {});
+          }
           clearHeartbeat();
           try { ws.close(); } catch {}
           return;
@@ -1200,6 +1204,8 @@ async function connectLoop() {
   }
 }
 
+let feishuMeetingWatcher = null;
+
 return {
   handleSocketMessage,
   scanLedger,
@@ -1208,9 +1214,38 @@ return {
     if (result?.ok === false) return 1;
     // bot 通道打开时先认出 bot 私聊，不等第一次定时检查。
     if (owner.enabled() && ledgerStore()) owner.channel().catch(() => null);
+    // 可选：启用飞书会议自动总结触发器（实时事件 + 定时轮询兜底）。
+    const cfg = readConfig();
+    const feishuSettings = readFeishuMeetingConfig(cfg, baseDir);
+    const multicaCtx = multica();
+    if (feishuSettings && multicaCtx) {
+      const effectiveMultica = {
+        ...multicaCtx.settings,
+        agentId: feishuSettings.agentId || multicaCtx.settings.agentId,
+        agentName: feishuSettings.agentName || multicaCtx.settings.agentName,
+      };
+      feishuMeetingWatcher = createFeishuMeetingWatcher({
+        settings: feishuSettings,
+        multica: createMultica(effectiveMultica, runCli),
+        runCli: runCli === spawnCli ? null : runCli,
+        now,
+        logger: console,
+      });
+      feishuMeetingWatcher.start().catch((err) => {
+        console.error('[bridge] Feishu meeting watcher start failed:', err?.message || 'START_FAILED');
+      });
+    }
     // 定时器在 bridge 里，每分钟查一次账本。
     setInterval(scanLedger, 60000).unref();
     return 0;
+  },
+  stop: async () => {
+    clearHeartbeat();
+    try { activeWs?.close(); } catch {}
+    if (feishuMeetingWatcher) {
+      await feishuMeetingWatcher.stop();
+      feishuMeetingWatcher = null;
+    }
   },
 };
 }
@@ -1218,6 +1253,12 @@ return {
 export async function main(argv = process.argv.slice(2), options = {}) {
   const logger = options.logger || globalThis.console;
   const bridge = createBridge(options);
+  const shutdown = async () => {
+    await bridge.stop();
+    process.exit(0);
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
   return bridge.start();
 }
 

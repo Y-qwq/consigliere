@@ -66,5 +66,17 @@
         "path": "multica/skills/assistant/SKILL.md"
       }
     ]
+  },
+  "feishuMeeting": {
+    "enabled": false,
+    "larkCli": "lark-cli",
+    "events": [
+      "vc.note.generated_v1",
+      "minutes.minute.generated_v1"
+    ],
+    "pollIntervalMinutes": 30,
+    "lookbackDays": 1,
+    "timezone": "Asia/Singapore",
+    "stateFile": "feishu-meetings.json"
   }
 }
