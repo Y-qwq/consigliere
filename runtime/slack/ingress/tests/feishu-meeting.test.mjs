@@ -12,6 +12,7 @@ import {
   formatDateInZone,
   parseCliJson,
   parseFeishuEvent,
+  parseMeetingTimeMs,
   readFeishuMeetingConfig,
 } from '../payload/feishu-meeting.mjs';
 
@@ -54,6 +55,7 @@ test('readFeishuMeetingConfig returns null when disabled and applies defaults wh
   assert.deepEqual(cfg.events, DEFAULT_EVENTS);
   assert.equal(cfg.pollIntervalMinutes, 30);
   assert.equal(cfg.lookbackDays, 1);
+  assert.equal(cfg.minuteFallbackGraceMinutes, 15);
   assert.equal(cfg.timezone, 'Asia/Shanghai');
   assert.equal(cfg.stateFile, path.join('/tmp/base', 'feishu-meetings.json'));
   assert.equal(cfg.agentId, null);
@@ -114,11 +116,14 @@ test('parseFeishuEvent parses meeting-sourced note and minute events and ignores
   assert.equal(parseFeishuEvent('minutes.minute.generated_v1', 'not json'), null);
 });
 
-test('parseCliJson strips progress preamble and formatDateInZone respects timezone', () => {
+test('parseCliJson strips progress preamble and formatDateInZone / parseMeetingTimeMs respect timezone', () => {
   const out = '[vc +detail] querying 1 meeting_id(s)\n{"ok":true,"data":{"meetings":[]}}';
   assert.deepEqual(parseCliJson(out), { ok: true, data: { meetings: [] } });
   // 2026-12-17T18:00:00Z is 2026-12-18 in Asia/Singapore (UTC+8)
   assert.equal(formatDateInZone(Date.parse('2026-12-17T18:00:00Z'), 'Asia/Singapore'), '2026-12-18');
+  assert.equal(parseMeetingTimeMs('2026-12-18 18:28', 'Asia/Singapore'), Date.parse('2026-12-18T10:28:00Z'));
+  assert.equal(parseMeetingTimeMs('2026-12-18T10:28:00Z', 'Asia/Singapore'), Date.parse('2026-12-18T10:28:00Z'));
+  assert.equal(parseMeetingTimeMs('', 'Asia/Singapore'), null);
 });
 
 test('first boot seeds ready meetings without dispatching, leaves in-progress meetings unseeded, and triggers once ready', async () => {
@@ -320,4 +325,188 @@ test('buildMeetingSummaryTask formats prompt with non-bridge instruction and tel
   assert.match(description, /不是 Slack bridge 对话任务/);
   assert.match(description, /tell-owner/);
   assert.match(description, /772045/);
+  assert.match(description, /不下载原始音视频/);
+});
+
+test('polling waits during grace window when only minute_token exists, then dispatches immediately once note_id arrives', async () => {
+  const dir = makeTempDir();
+  try {
+    const stateFile = path.join(dir, 'feishu-meetings.json');
+    fs.writeFileSync(stateFile, JSON.stringify({ version: 1, seededAt: '2026-12-18T00:00:00Z', processed: {} }));
+
+    let pollStep = 0;
+    let currentNow = Date.parse('2026-12-18T10:29:14Z'); // 18:29:14 SG (1m14s after 18:28 end)
+    const createdTasks = [];
+
+    const runCli = async (_bin, args) => {
+      if (args[1] === '+search') {
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, items: [{ id: 'm_race' }] } }), stderr: '' };
+      }
+      if (args[1] === '+detail') {
+        pollStep++;
+        const m = pollStep === 1
+          ? { meeting_id: 'm_race', topic: 'Weekly Sync', start_time: '2026-12-18 17:01', end_time: '2026-12-18 18:28', note_id: '', minute_token: 'fixture_min_race' }
+          : { meeting_id: 'm_race', topic: 'Weekly Sync', start_time: '2026-12-18 17:01', end_time: '2026-12-18 18:28', note_id: 'n_race', minute_token: 'fixture_min_race' };
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { meetings: [m] } }), stderr: '' };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const multica = {
+      async createTask(title, description) {
+        createdTasks.push({ title, description });
+        return { id: '00000000-0000-0000-0000-000000000010', identifier: 'TASK-10010' };
+      },
+    };
+
+    const settings = readFeishuMeetingConfig({
+      feishuMeeting: { enabled: true, stateFile, events: [], timezone: 'Asia/Singapore', minuteFallbackGraceMinutes: 15 },
+    }, dir);
+    const watcher = createFeishuMeetingWatcher({ settings, multica, runCli, now: () => currentNow, logger: silentLogger });
+
+    // Poll 1: 1m after meeting ended, only minute_token exists -> skipped
+    const r1 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.triggered, 0);
+    assert.equal(createdTasks.length, 0);
+
+    // Poll 2: 2m after meeting ended, note_id is ready -> dispatched immediately
+    currentNow = Date.parse('2026-12-18T10:30:30Z');
+    const r2 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.triggered, 1);
+    assert.equal(createdTasks.length, 1);
+    assert.match(createdTasks[0].description, /note_id: `n_race`/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('minute-only fallback triggers after grace window and upgrades once when note_id arrives later', async () => {
+  const dir = makeTempDir();
+  try {
+    const stateFile = path.join(dir, 'feishu-meetings.json');
+    fs.writeFileSync(stateFile, JSON.stringify({ version: 1, seededAt: '2026-12-18T00:00:00Z', processed: {} }));
+
+    let pollStep = 0;
+    const currentNow = Date.parse('2026-12-18T10:50:00Z'); // 18:50 SG (22m after 18:28 end > 15m grace)
+    const createdTasks = [];
+
+    const runCli = async (_bin, args) => {
+      if (args[1] === '+search') {
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, items: [{ id: 'm_upgrade' }] } }), stderr: '' };
+      }
+      if (args[1] === '+detail') {
+        pollStep++;
+        const m = pollStep <= 2
+          ? { meeting_id: 'm_upgrade', topic: 'Late Note Sync', start_time: '2026-12-18 17:01', end_time: '2026-12-18 18:28', note_id: '', minute_token: 'fixture_min_up' }
+          : { meeting_id: 'm_upgrade', topic: 'Late Note Sync', start_time: '2026-12-18 17:01', end_time: '2026-12-18 18:28', note_id: 'n_late', minute_token: 'fixture_min_up' };
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { meetings: [m] } }), stderr: '' };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const multica = {
+      async createTask(title, description) {
+        createdTasks.push({ title, description });
+        return { id: `00000000-0000-0000-0000-0000000000${createdTasks.length}`, identifier: `TASK-1002${createdTasks.length}` };
+      },
+    };
+
+    const settings = readFeishuMeetingConfig({
+      feishuMeeting: { enabled: true, stateFile, events: [], timezone: 'Asia/Singapore', minuteFallbackGraceMinutes: 15 },
+    }, dir);
+    const watcher = createFeishuMeetingWatcher({ settings, multica, runCli, now: () => currentNow, logger: silentLogger });
+
+    // Poll 1: past grace window -> minute fallback dispatches
+    const r1 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r1.triggered, 1);
+    assert.equal(createdTasks.length, 1);
+
+    // Poll 2: still only minute_token -> does not duplicate fallback
+    const r2 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r2.triggered, 0);
+    assert.equal(createdTasks.length, 1);
+
+    // Poll 3: note_id arrives -> upgrades and dispatches once
+    const r3 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r3.triggered, 1);
+    assert.equal(createdTasks.length, 2);
+    assert.match(createdTasks[1].description, /note_id: `n_late`/);
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(saved.processed.m_upgrade.upgradedFromMinuteFallback, true);
+    assert.equal(saved.processed.m_upgrade.noteId, 'n_late');
+
+    // Poll 4: fully processed -> skipped
+    const r4 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r4.triggered, 0);
+    assert.equal(createdTasks.length, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('realtime minute event defers dispatch so subsequent note event wins without double-trigger', async () => {
+  const dir = makeTempDir();
+  try {
+    const stateFile = path.join(dir, 'feishu-meetings.json');
+    fs.writeFileSync(stateFile, JSON.stringify({ version: 1, seededAt: '2026-12-18T00:00:00Z', processed: {} }));
+
+    const spawned = new Map();
+    const spawnFn = (_bin, args) => {
+      const child = makeFakeChild();
+      spawned.set(args[2], child);
+      return child;
+    };
+
+    const createdTasks = [];
+    const multica = {
+      async createTask(title, description) {
+        createdTasks.push({ title, description });
+        return { id: '00000000-0000-0000-0000-000000000030', identifier: 'TASK-10030' };
+      },
+    };
+
+    const settings = readFeishuMeetingConfig({
+      feishuMeeting: { enabled: true, stateFile, pollIntervalMinutes: 0, minuteFallbackGraceMinutes: 15 },
+    }, dir);
+    const watcher = createFeishuMeetingWatcher({
+      settings,
+      multica,
+      spawnFn,
+      runCli: async () => ({ code: 0, stdout: '{"ok":true,"data":{"has_more":false,"items":[]}}', stderr: '' }),
+      logger: silentLogger,
+    });
+
+    await watcher.start();
+    const noteChild = spawned.get('vc.note.generated_v1');
+    const minChild = spawned.get('minutes.minute.generated_v1');
+
+    // Minute event arrives FIRST -> deferred, not dispatched immediately
+    minChild.stdout.write(`${JSON.stringify({
+      type: 'minutes.minute.generated_v1',
+      event_id: 'e_min_first',
+      minute_token: 'fixture_min_first',
+      title: 'Design Review',
+      minute_source: { source_type: 'meeting', source_entity_id: 'm_ev_race' },
+    })}\n`);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(createdTasks.length, 0);
+
+    // Note event arrives next -> dispatches immediately and cancels deferred minute fallback
+    noteChild.stdout.write(`${JSON.stringify({
+      type: 'vc.note.generated_v1',
+      event_id: 'e_note_second',
+      note_id: 'n_ev_second',
+      note_token: 'fixture_note_doc_second',
+      note_source: { source_type: 'meeting', source_entity_id: 'm_ev_race' },
+    })}\n`);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(createdTasks.length, 1);
+    assert.match(createdTasks[0].description, /note_id: `n_ev_second`/);
+
+    await watcher.stop();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

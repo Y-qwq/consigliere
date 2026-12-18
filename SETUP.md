@@ -233,7 +233,7 @@ node ~/.consigliere/slack-bridge/guard-cli.mjs check
 
 如果日常使用飞书视频会议并开启智能纪要或妙记，可在 L2 的 `bridge.mjs` 中按需启用 `feishu-meeting.mjs`：
 
-- **双层触发**：实时层通过 `lark-cli event consume --as user` 长连接监听 `vc.note.generated_v1`（智能纪要生成）与 `minutes.minute.generated_v1`（妙记生成）；兜底层在启动、每 30 分钟及 Mac 休眠唤醒后用 `vc +search` + `vc +detail` 补扫近 1 天有产物的会议，按 `meeting_id` 跨源去重。
+- **双层触发（智能纪要为主、妙记为可选兜底）**：实时层通过 `lark-cli event consume --as user` 长连接监听 `vc.note.generated_v1`（智能纪要生成）与 `minutes.minute.generated_v1`（妙记生成）；兜底层在启动、每 30 分钟及 Mac 休眠唤醒后用 `vc +search` + `vc +detail` 补扫近 1 天有产物的会议，按 `meeting_id` 跨源去重。智能纪要和逐字稿（`note_id`）为主来源；若仅检测到录制妙记（`minute_token`）而尚无 `note_id`，默认等待 `minuteFallbackGraceMinutes`（15 分钟）宽限期避免抢跑无权妙记，且即便已兜底触发，后续补出 `note_id` 仍会自动升级补跑一次。
 - **首次基线**：首次无状态文件启动时，自动跳过已有产物的历史会议（不补发刷屏），但正在进行中尚未出产物的会议不跳过。
 - **启用方式**：
   1. 本机安装并登录 `lark-cli`（user 身份授予 `vc:note:read`、`minutes:minutes.basic:read`、`minutes:minutes.artifacts:read`、`vc:meeting.search:read` 等 scope）。

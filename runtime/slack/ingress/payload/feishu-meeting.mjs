@@ -1,6 +1,7 @@
 // 飞书会议自动总结触发器（实时事件 + 定时轮询兜底）。
-// 实时层：通过 `lark-cli event consume <EventKey> --as user` 长连接监听智能纪要与妙记生成事件；
+// 实时层：通过 `lark-cli event consume <EventKey> --as user` 长连接监听智能纪要（主）与妙记（可选兜底）生成事件；
 // 兜底层：按间隔（及休眠唤醒后）通过 `lark-cli vc +search` + `vc +detail` 补扫漏掉的会议；
+// 以智能纪要/逐字稿（note_id）为主触发源，仅存在录制妙记（minute_token）时先等待宽限期再兜底，避免无权妙记抢跑并吞掉随后生成的 note_id。
 // 去重后为每场有产物的会议创建一条 Multica 任务，由助理拉取纪要/逐字稿总结后通过 `slack-cli.mjs tell-owner` 发到主人私聊。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -11,6 +12,7 @@ import { readMulticaConfig, createMultica } from './multica.mjs';
 export const DEFAULT_EVENTS = ['vc.note.generated_v1', 'minutes.minute.generated_v1'];
 const DEFAULT_POLL_MINUTES = 30;
 const DEFAULT_LOOKBACK_DAYS = 1;
+const DEFAULT_MINUTE_GRACE_MINUTES = 15;
 const DEFAULT_TIMEZONE = 'Asia/Singapore';
 const DEFAULT_STATE_FILE = 'feishu-meetings.json';
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -37,6 +39,9 @@ export function readFeishuMeetingConfig(config, baseDir = process.cwd()) {
   const lookbackDays = Number.isFinite(Number(raw.lookbackDays))
     ? Math.max(0, Math.min(30, Math.floor(Number(raw.lookbackDays))))
     : DEFAULT_LOOKBACK_DAYS;
+  const minuteFallbackGraceMinutes = Number.isFinite(Number(raw.minuteFallbackGraceMinutes))
+    ? Math.max(0, Math.min(180, Math.floor(Number(raw.minuteFallbackGraceMinutes))))
+    : DEFAULT_MINUTE_GRACE_MINUTES;
   const timezone = nonEmpty(raw.timezone)
     || nonEmpty(config?.ledger?.workHours?.timezone)
     || DEFAULT_TIMEZONE;
@@ -50,6 +55,7 @@ export function readFeishuMeetingConfig(config, baseDir = process.cwd()) {
     events,
     pollIntervalMinutes: pollMinutes,
     lookbackDays,
+    minuteFallbackGraceMinutes,
     timezone,
     stateFile,
     agentId: agentId && UUID.test(agentId) ? agentId : null,
@@ -75,6 +81,41 @@ export function formatDateInZone(tsMs, timeZone = DEFAULT_TIMEZONE) {
   }).formatToParts(new Date(tsMs));
   const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
   return `${map.year}-${map.month}-${map.day}`;
+}
+
+// 解析 `vc +detail` 返回的本地时间字符串（如 `2026-12-18 18:28`）或带时区的 ISO 时间。
+export function parseMeetingTimeMs(timeStr, timeZone = DEFAULT_TIMEZONE) {
+  const trimmed = nonEmpty(timeStr);
+  if (!trimmed) return null;
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed)) {
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  const m = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const [, y, mo, d, h, mi, s = '00'] = m;
+  const utcGuess = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s));
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(utcGuess));
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  const zonedAsUtc = Date.UTC(
+    Number(map.year),
+    Number(map.month) - 1,
+    Number(map.day),
+    Number(map.hour),
+    Number(map.minute),
+    Number(map.second),
+  );
+  const result = utcGuess - (zonedAsUtc - utcGuess);
+  return Number.isFinite(result) ? result : null;
 }
 
 // 解析 `lark-cli event consume` 输出的一行 NDJSON，只接收来源为 meeting 的纪要/妙记事件。
@@ -143,7 +184,7 @@ export function buildMeetingSummaryTask(meeting) {
     '## 执行步骤',
     '1. 按 `lark-meeting` skill 使用 `--as user` 拉取本场会议的完整信息与产物：',
     `   - 先运行 \`lark-cli vc +detail --meeting-ids "${meeting.meetingId}" --as user --format json\` 获取最新主题、时间、\`note_id\` 与 \`minute_token\`。`,
-    '   - 优先读取智能纪要（`note +detail` → `docs +fetch` 读 `note_doc_token`，必要时按 `note_display_type` 读逐字稿）；无 `note_id` 但有 `minute_token` 时用 `lark-cli minutes +detail --minute-tokens "<minute_token>" --transcript --output-dir ./transcripts --as user` 拉取文字记录。',
+    '   - 以智能纪要和逐字稿为主来源（`note +detail` → `docs +fetch` 读 `note_doc_token`，必要时按 `note_display_type` 读逐字稿）；录制妙记（`minute_token`）仅作可选兜底——只有当 `vc +detail` 确实无 `note_id` 时才尝试 `lark-cli minutes +detail --minute-tokens "<minute_token>" --transcript --output-dir ./transcripts --as user` 拉取文字记录，不下载原始音视频。',
     '   - 用 `lark-cli drive metas batch_query` 拿到纪要文档链接（有则附在总结末尾）。',
     '2. 基于会议内容提炼结构化中文总结，包含：',
     '   - **核心结论与决定**',
@@ -225,28 +266,79 @@ export function createFeishuMeetingWatcher(options) {
   let polling = false;
   const children = new Map();
   const retryTimers = new Map();
+  const minuteFallbackTimers = new Map();
+  const minuteOnlyFirstSeen = new Map();
   const inFlight = new Set();
 
   let { exists: stateExisted, data: state } = loadState(settings.stateFile);
 
-  function isProcessed(meetingId) {
-    return Boolean(state.processed[meetingId]) || inFlight.has(meetingId);
+  function getMinuteGraceMs() {
+    const mins = Number.isFinite(Number(settings.minuteFallbackGraceMinutes))
+      ? Math.max(0, Number(settings.minuteFallbackGraceMinutes))
+      : DEFAULT_MINUTE_GRACE_MINUTES;
+    return mins * 60 * 1000;
+  }
+
+  function isProcessed(meetingId, { hasNote = false } = {}) {
+    if (inFlight.has(meetingId)) return true;
+    const entry = state.processed[meetingId];
+    if (!entry) return false;
+    if (entry.seeded === true) return true;
+    if (nonEmpty(entry.noteId)) return true;
+    // 此前仅靠 minute_token 兜底触发过：若现在拿到 note_id，允许升级补跑一次；否则不重复兜底。
+    return !hasNote;
+  }
+
+  function shouldInspectInPoll(meetingId) {
+    if (inFlight.has(meetingId)) return false;
+    const entry = state.processed[meetingId];
+    if (!entry) return true;
+    // 仅靠 minute_token 兜底触发过的会议，仍在窗口内继续检查是否补出了 note_id。
+    return entry.seeded !== true && !nonEmpty(entry.noteId);
+  }
+
+  function cancelMinuteFallback(meetingId) {
+    const timer = minuteFallbackTimers.get(meetingId);
+    if (timer) {
+      clearTimeout(timer);
+      minuteFallbackTimers.delete(meetingId);
+    }
+  }
+
+  function isMinuteFallbackReady(meeting, nowMs) {
+    const graceMs = getMinuteGraceMs();
+    if (graceMs <= 0) return true;
+    const endMs = parseMeetingTimeMs(meeting?.end_time, settings.timezone);
+    if (endMs !== null) {
+      return nowMs - endMs >= graceMs;
+    }
+    const id = meeting.meeting_id.trim();
+    if (!minuteOnlyFirstSeen.has(id)) {
+      minuteOnlyFirstSeen.set(id, nowMs);
+      return false;
+    }
+    return nowMs - minuteOnlyFirstSeen.get(id) >= graceMs;
   }
 
   async function dispatchMeeting(meeting) {
-    if (!meeting?.meetingId || isProcessed(meeting.meetingId)) return { skipped: true };
+    const hasNote = Boolean(nonEmpty(meeting?.noteId));
+    if (!meeting?.meetingId || isProcessed(meeting.meetingId, { hasNote })) return { skipped: true };
+    cancelMinuteFallback(meeting.meetingId);
+    minuteOnlyFirstSeen.delete(meeting.meetingId);
     inFlight.add(meeting.meetingId);
     try {
+      const prev = state.processed[meeting.meetingId];
       const { title, description } = buildMeetingSummaryTask(meeting);
       const created = await multica.createTask(title, description);
       state.processed[meeting.meetingId] = {
         triggeredAt: new Date(now()).toISOString(),
         source: meeting.trigger,
-        topic: meeting.topic || null,
+        topic: meeting.topic || prev?.topic || null,
         noteId: meeting.noteId || null,
-        minuteToken: meeting.minuteToken || null,
+        minuteToken: meeting.minuteToken || prev?.minuteToken || null,
         taskId: created.id,
         taskIdentifier: created.identifier || null,
+        ...(prev && !nonEmpty(prev.noteId) && hasNote ? { upgradedFromMinuteFallback: true } : {}),
       };
       stateExisted = true;
       saveState(settings.stateFile, state, now());
@@ -320,7 +412,7 @@ export function createFeishuMeetingWatcher(options) {
       const endDate = formatDateInZone(nowMs, settings.timezone);
       const startDate = formatDateInZone(nowMs - settings.lookbackDays * 24 * 60 * 60 * 1000, settings.timezone);
       const ids = await searchMeetings(startDate, endDate);
-      const pendingIds = ids.filter((id) => !isProcessed(id));
+      const pendingIds = ids.filter((id) => shouldInspectInPoll(id));
       const isInitialSeed = seedIfFresh && !stateExisted;
       if (pendingIds.length === 0) {
         if (isInitialSeed) {
@@ -355,15 +447,23 @@ export function createFeishuMeetingWatcher(options) {
 
       let triggered = 0;
       for (const m of readyMeetings) {
+        const id = m.meeting_id.trim();
+        const noteId = nonEmpty(m.note_id);
+        const minuteToken = nonEmpty(m.minute_token);
+        if (!noteId) {
+          // 仅有录制妙记而尚无智能纪要：已兜底触发过或仍在宽限期内则跳过，避免抢跑无权妙记。
+          if (isProcessed(id, { hasNote: false })) continue;
+          if (!isMinuteFallbackReady(m, nowMs)) continue;
+        }
         const res = await dispatchMeeting({
-          meetingId: m.meeting_id.trim(),
+          meetingId: id,
           topic: nonEmpty(m.topic),
           startTime: nonEmpty(m.start_time),
           endTime: nonEmpty(m.end_time),
-          noteId: nonEmpty(m.note_id),
+          noteId,
           noteToken: null,
           verbatimToken: null,
-          minuteToken: nonEmpty(m.minute_token),
+          minuteToken,
           eventId: null,
           trigger: 'poll:vc+search',
         });
@@ -397,7 +497,23 @@ export function createFeishuMeetingWatcher(options) {
         stdoutBuf = stdoutBuf.slice(nl + 1);
         const parsed = parseFeishuEvent(eventKey, line);
         if (parsed) {
-          dispatchMeeting(parsed).catch(() => {});
+          if (nonEmpty(parsed.noteId)) {
+            dispatchMeeting(parsed).catch(() => {});
+          } else if (!isProcessed(parsed.meetingId, { hasNote: false })) {
+            // 仅收到录制妙记事件：先等宽限期让智能纪要（vc.note.generated_v1）优先触发，到期仍无 note 才兜底。
+            const graceMs = getMinuteGraceMs();
+            if (graceMs <= 0) {
+              dispatchMeeting(parsed).catch(() => {});
+            } else if (!minuteFallbackTimers.has(parsed.meetingId)) {
+              const timer = setTimeout(() => {
+                minuteFallbackTimers.delete(parsed.meetingId);
+                if (stopped || isProcessed(parsed.meetingId, { hasNote: false })) return;
+                dispatchMeeting(parsed).catch(() => {});
+              }, graceMs);
+              timer.unref?.();
+              minuteFallbackTimers.set(parsed.meetingId, timer);
+            }
+          }
         }
       }
     });
@@ -458,6 +574,9 @@ export function createFeishuMeetingWatcher(options) {
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
       for (const timer of retryTimers.values()) clearTimeout(timer);
       retryTimers.clear();
+      for (const timer of minuteFallbackTimers.values()) clearTimeout(timer);
+      minuteFallbackTimers.clear();
+      minuteOnlyFirstSeen.clear();
       const exits = [];
       for (const child of children.values()) {
         exits.push(new Promise((resolve) => {
