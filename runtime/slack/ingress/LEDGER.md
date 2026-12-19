@@ -194,11 +194,11 @@ node slack-cli.mjs react|unreact <channel> <timestamp> <name>
 
 当 `ownerChannel: "slack_bot"` 且配置了 `SLACK_BOT_TOKEN` 时启用，采用**「可变主楼状态卡 + 只增不改 Thread 历史」**模式：
 
-- **主楼状态卡（按对话合并复用）**：加粗 `图标 状态｜主题` + 来源/频道/编号/原消息链接 + ≤ 120 字短摘要。同一个 `conversation` 后续再产生新事项通知时，原地刷新已有主楼状态卡并把详情追加到该主楼 thread，不再反复弹新的顶层卡。
+- **主楼状态卡（按活跃对话合并复用）**：加粗 `图标 状态｜主题` + 来源/频道/编号/原消息链接 + ≤ 120 字短摘要。同一个 `conversation` 仍有未结主楼状态卡时，后续事项原地刷新该主楼状态卡并把详情追加到其 thread，不再反复弹新顶层卡（其中 `done` 通知追加到 thread 但不覆盖仍挂着其它未结事项的主楼状态与按钮）；若该对话之前的旧主楼卡下所有事项均已结单/已停，新事项会新开顶层主楼卡，避免被埋进陈年旧楼。
   - `awaiting_approval` 挂 `[ ✅ 按方案执行 ]` `[ ✏️ 改指令 ]` `[ 🙋 我自己来 ]` `[ ❌ 不执行 ]`（默认排工作时间提醒）
   - `awaiting_owner` 挂 `[ ✅ 已办完 ]` `[ 🤖 让 <助理> 办 ]` `[ ✏️ 写指示给 <助理> ]` `[ ⚪ 不用处理 ]`（默认不排延迟提醒，只进每日简报；显式传 `--remind-at` 仍可提醒）
   - 进入在办或终态（`🔵` / `✅` / `⚪`）时原地 `chat.update` 主楼并清空按钮；Owner 在原频道 thread 自己回复后，自动静音该对话下等待卡片的后续提醒并在主楼标注 `原 thread 已回复`。
-- **Thread 历史（Append-only）**：首次通知后立刻在 thread 追加第 1 条完整正文；卡内后续追加仅 `remind` 与 `approval` 显式 `@Owner`，`note` / `done` / `withheld` / `owner` 静默追加不强弹窗；无文本输入的一键按钮只原地更新主楼不再刷 thread，仅用户填写了补充说明或原因时才追加进 thread。
+- **Thread 历史（Append-only）**：首次通知后立刻在 thread 追加第 1 条完整正文；卡内后续追加仅 `remind`、`approval` 与显式 `close --notify` 显式 `@Owner`，其余 `note` / `done` / `withheld` / `owner` 静默追加不强弹窗；无文本输入的一键按钮只原地更新主楼不再刷 thread，仅用户填写了补充说明或原因时才追加进 thread。显式 `close --notify` 即使 bot 已在原 thread 回过（`reply_as = 'bot'`）也照常通知主人，用于先回原 thread、后异步产出新 PR 等主人接手的场景。
 - **交互按钮回调**：bridge 复用 Socket Mode 接收 `block_actions` 与 `view_submission`，硬校验 `user.id === Owner`。点「按方案执行 / 让助理办」直接 `approve` 并唤醒助理；点「我自己来」将 `semi` 原地转为 `manual`（不取消，做完前置准备后仍可点「让助理办」或「已办完」）；点「改指令」弹窗输入新指令或条件，默认调用 `revise` 将事项暂切入 `in_progress`（保留未放行 `semi` 硬锁、原地刷新主楼为 `🔵 按意见处理中` 并撤按钮、同步 Slack 会话为 `processing`、清延迟提醒并排 `lookback`）再唤醒助理，也可选「附此条件直接执行原方案」；点「不执行」弹出可选原因输入框提交后 `stop`；点「已办完」走 `resolveVerified`；并兼容旧卡片的「静音提醒」。`guard.notifyUnprotected: false` 时非受保护规则同步静默生效，不再发 Bot DM。
 - **每日简报收敛**：主楼只发 1 行各组计数；有未结待办时 thread 仅展开待办（每组最多 15 条、摘要 ≤ 70 字），已归档组只计总数；无未结待办时只发主楼一行。
 - **私聊访问隔离**：Bot DM 仅服务 Owner。其他人私聊 Bot 一律不入账，仅以英文礼貌说明这是 Owner 的个人助理（每会话每天最多回复一次）。

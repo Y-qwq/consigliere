@@ -339,6 +339,41 @@ test('items in the same conversation reuse the existing head card and quiet note
   const updatesAfterResolve = f.calls.filter((c) => c.method === 'chat.update' && c.body.ts === '801.1');
   assert.equal(updatesAfterResolve.length, updatesBeforeResolve + 1);
   assert.match(bodyMarkdown(updatesAfterResolve.at(-1).body), /已办完/);
+
+  // 当旧主楼卡仍有未结事项（第一件仍 awaiting_owner）时，同对话另一件显式 close --notify：
+  // 追发进当前活跃主楼 thread 且显式 @ 主人，同时不覆盖主楼卡仍挂着的活跃状态。
+  const siblingItem = f.withStore((store) => {
+    const { item } = store.record({ channel: 'CFAKECHAN1', messageTs: '500.10', threadTs: '500.0', conversation: 'CFAKECHAN1:500.0', requester: 'UFAKEASKER', entry: 'mention' });
+    return store.enrich(item.id, { requesterKind: 'member' });
+  });
+  await record('outcome', String(siblingItem.id), 'auto', '--topic', 'synthetic async pr');
+  await f.cli('reply-item', String(siblingItem.id), 'workaround posted in thread');
+  const updatesBeforeSibling = f.calls.filter((c) => c.method === 'chat.update' && c.body.ts === '801.1').length;
+  const siblingClosed = await record('close', String(siblingItem.id), '--evidence', 'opened PR #999 for review', '--notify');
+  assert.equal(siblingClosed.notice, 'sent');
+  assert.equal(posts(f).filter((p) => !p.body.thread_ts).length, 1, 'active head card is still reused');
+  const siblingReply = posts(f).at(-1);
+  assert.equal(siblingReply.body.thread_ts, '801.1');
+  assert.equal(siblingReply.body.blocks?.[1]?.type, 'section', 'explicit close --notify mentions owner in reused thread');
+  assert.equal(
+    f.calls.filter((c) => c.method === 'chat.update' && c.body.ts === '801.1').length,
+    updatesBeforeSibling,
+    'done notice on shared active card must not clobber the active head card',
+  );
+
+  // 当旧主楼卡下所有事项都结单/已停后，同一对话的新事项不再埋进陈年旧楼，而是新开顶层主楼卡。
+  await record('resolve', String(f.item.id), '--evidence', 'first manual item finished');
+  const laterWave = f.withStore((store) => {
+    const { item } = store.record({ channel: 'CFAKECHAN1', messageTs: '500.20', threadTs: '500.0', conversation: 'CFAKECHAN1:500.0', requester: 'UFAKEASKER', entry: 'mention' });
+    return store.enrich(item.id, { requesterKind: 'member' });
+  });
+  await record('outcome', String(laterWave.id), 'auto', '--topic', 'later wave pr');
+  await f.cli('reply-item', String(laterWave.id), 'later wave reply in thread');
+  const laterClosed = await record('close', String(laterWave.id), '--evidence', 'opened PR #1000 ready to merge', '--notify');
+  assert.equal(laterClosed.notice, 'sent');
+  const topPostsWave2 = posts(f).filter((p) => !p.body.thread_ts);
+  assert.equal(topPostsWave2.length, 2, 'completed old head card must not swallow a new wave');
+  assert.match(bodyMarkdown(topPostsWave2[1].body), /办完了｜later wave pr/);
 });
 
 test('a summary that looks like it carries a credential is not passed on to Owner', async (t) => {
@@ -744,32 +779,42 @@ test("work the assistant did on its own is not reported to Owner again when the 
   assert.equal(quiet.notice, undefined);
   assert.equal(toOwnerTop(), 0);
 
-  // bot 回过的，即使用 Owner 的账号做了对外动作、助理加了 --notify，也不再私聊他：结论和链接已在 thread 里。
-  const approvedPr = add('CFAKECHAN2', '551.1');
-  await record('outcome', String(approvedPr.id), 'auto');
-  await f.cli('reply-item', String(approvedPr.id), 'approved on GitHub');
-  assert.equal((await record('close', String(approvedPr.id), '--evidence', "approved with Owner's GitHub account", '--notify')).notice, undefined);
-  assert.equal(toOwnerTop(), 0);
+  // bot 回过原 thread 且显式加了 --notify（如先回复同事、后异步新开 PR 等主人合入）：照样私聊告诉他。
+  const asyncPr = add('CFAKECHAN2', '551.1');
+  await record('outcome', String(asyncPr.id), 'auto', '--topic', 'async pr follow-up');
+  await f.cli('reply-item', String(asyncPr.id), 'shared workaround in thread');
+  assert.equal((await record('close', String(asyncPr.id), '--evidence', 'opened PR #1001 ready to merge', '--notify')).notice, 'sent');
+  assert.equal(toOwnerTop(), 1);
 
-  // Owner 确认后执行、bot 在 thread 里回过的：同样不再私聊。
+  // Owner 确认后执行、bot 在 thread 里回过且未加 --notify 的：同样不再私聊。
   const confirmed = add('CFAKECHAN3', '553.1');
   await record('outcome', String(confirmed.id), 'semi', '--summary', 'synthetic plan', '--confirmed', 'synthetic go');
   await f.cli('reply-item', String(confirmed.id), 'synthetic done');
   assert.equal((await record('close', String(confirmed.id), '--evidence', 'done after confirmation')).notice, undefined);
-  assert.equal(toOwnerTop(), 0);
+  assert.equal(toOwnerTop(), 1);
 
   // 没有回复、加了 --notify：照样告诉他（主楼 1 条 + thread 详情 1 条）。
   const silent = add('CFAKECHAN4', '554.1');
   await record('outcome', String(silent.id), 'auto');
   assert.equal((await record('close', String(silent.id), '--evidence', 'pushed with Owner\'s account', '--notify')).notice, 'sent');
-  assert.equal(toOwnerTop(), 1);
+  assert.equal(toOwnerTop(), 2);
 
   // 回复用的是 Owner 的账号（多人私聊）：告诉他。
   const inGroup = add('GFAKEMPIM1', '552.1');
   await record('outcome', String(inGroup.id), 'auto');
   assert.equal((await f.cli('reply-item', String(inGroup.id), 'synthetic')).output.as, 'owner');
   assert.equal((await record('close', String(inGroup.id), '--evidence', 'answered as Owner')).notice, 'sent');
-  assert.equal(toOwnerTop(), 2);
+  assert.equal(toOwnerTop(), 3);
+
+  // 已有自身主楼卡的事项显式 close --notify：追发到该卡 thread 并显式 @ 主人。
+  const approvedCard = add('CFAKECHAN5', '555.1');
+  await record('outcome', String(approvedCard.id), 'semi', '--topic', 'card notify check', '--summary', 'need approval');
+  await record('approve', String(approvedCard.id), '--note', 'go ahead');
+  await f.cli('reply-item', String(approvedCard.id), 'replied in channel');
+  const cardClosed = await record('close', String(approvedCard.id), '--evidence', 'opened PR #1002', '--notify');
+  assert.equal(cardClosed.notice, 'sent');
+  const cardThreadReply = posts(f).at(-1);
+  assert.equal(cardThreadReply.body.blocks?.[1]?.type, 'section', 'explicit close --notify mentions owner in existing item thread');
 });
 
 test("when Owner asks for it privately, the reply goes to him in the bot's DM as a new message, not to the thread, and is never rewritten as a status", async (t) => {

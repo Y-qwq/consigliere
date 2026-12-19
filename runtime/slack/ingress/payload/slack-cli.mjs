@@ -1173,14 +1173,16 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
   }
 
   if (action === 'notify-item') {
-    // 不带 --kind 时是 bot 要问 Owner 的话；--kind 由事项命令内部使用，按事项内容拼通知。
+    // 不带 --kind 时是 bot 要问 Owner 的话；--kind 与 --mention 由事项命令内部使用，按事项内容拼通知。
     const [id, ...rest] = args;
-    let kind = 'note', bodyStdin = false, bodyFile = null;
+    let kind = 'note', bodyStdin = false, bodyFile = null, mention = false;
     const textParts = [];
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === '--kind') {
         if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
         kind = rest[++i];
+      } else if (rest[i] === '--mention') {
+        mention = true;
       } else if (rest[i] === '--body-stdin') {
         bodyStdin = true;
       } else if (rest[i] === '--body-file') {
@@ -1197,7 +1199,7 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     const rule = findSecret(words);
     if (rule) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule } };
     return withItem(id, async (store, item) => {
-      const res = await ownerFor(store).notifyItem(item, kind, words);
+      const res = await ownerFor(store).notifyItem(item, kind, words, { mention });
       const notice = noticeOf(res);
       if (notice === 'failed') return { code: 1, output: { ok: false, error: res.reason, item_id: item.id, notice } };
       return { code: 0, output: { ok: true, item_id: item.id, notice, ...(res.ts ? { ts: res.ts } : {}) } };

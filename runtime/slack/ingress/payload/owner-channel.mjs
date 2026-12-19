@@ -876,9 +876,8 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
 
   // 关于一件事的通知：
   // - bot 私聊里交办的事：直接发在那个 thread 里。
-  // - 其它事：同一个对话共享一张主楼状态卡（含按钮），首次通知发主楼并把完整正文发进 thread 第 1 条；
-  //   同事项或同对话的后续通知一律刷新主楼并追加到该主楼 thread 里，不再反复弹新主楼卡。
-  async function notifyItem(item, kind, text = null) {
+  // - 其它事：同一对话若仍有活跃主楼状态卡则复用并追加到该主楼 thread；旧卡下事项全部结单/已停后则新开主楼卡，避免埋进陈年旧楼。
+  async function notifyItem(item, kind, text = null, { mention = false } = {}) {
     if (!enabled()) return { sent: false, reason: 'off' };
     let ch;
     try { ch = await channel(); } catch { ch = null; }
@@ -891,18 +890,19 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
     const head = kind === 'remind' ? (REMIND_HEADS[item.status] || '⏰ 提醒') : HEADS[kind];
     const body = kind === 'note' ? text : kind === 'done' ? (item.evidence || item.summary) : kind === 'withheld' ? null : item.summary;
     const label = BODY_LABELS[kind === 'remind' ? item.status : kind];
-    const mentionOwner = MENTION_ON_THREAD_KINDS.has(kind);
+    const mentionOwner = mention || MENTION_ON_THREAD_KINDS.has(kind);
     if (inBotDm) {
       return post(await compose(item, { head, label, body }, true), { threadTs: item.thread_ts, itemId: item.id, kind, mentionOwner: kind === 'remind' });
     }
     const existing = getStore()?.noticeThread(item.id);
     if (existing?.thread_ts) {
-      // Bot 发起的主楼若 Owner 从未回复过 thread，Slack 不会推送普通 thread 回复；仅关键类型显式 @ 主人。
+      // Bot 发起的主楼若 Owner 从未回复过 thread，Slack 不会推送普通 thread 回复；仅关键类型或显式 --notify 才 @ 主人。
       return post(composeDetail({ head, label, body }), { threadTs: existing.thread_ts, itemId: item.id, kind, mentionOwner });
     }
     const convHead = getStore()?.conversationHeadNotice?.(item.conversation);
     if (convHead?.ts) {
-      // 同一对话已有主楼状态卡：原地刷新主楼为当前事项状态，并把本事项详情追加到原主楼 thread，避免同 thread 反复弹新卡。
+      // 同一对话仍有活跃主楼状态卡：把本事项详情追加到原主楼 thread，避免同波次反复弹新卡；
+      // done 通知不覆盖仍挂着其它未结事项的主楼状态与操作按钮。
       const summaryText = await composeSummary(item, { head, label, body });
       const detail = composeDetail({ head, label, body });
       const chunks = splitMarkdown(detail);
@@ -917,7 +917,9 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
         if (!res.sent) return res;
         if (!firstRes) firstRes = res;
       }
-      await updateMessage(convHead.channel, convHead.ts, summaryText, { blocks: summaryBlocks(item, summaryText) });
+      if (kind !== 'done') {
+        await updateMessage(convHead.channel, convHead.ts, summaryText, { blocks: summaryBlocks(item, summaryText) });
+      }
       return { sent: true, channel: convHead.channel, ts: convHead.ts };
     }
     const summaryText = await composeSummary(item, { head, label, body });

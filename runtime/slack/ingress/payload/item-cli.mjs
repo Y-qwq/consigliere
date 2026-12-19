@@ -170,11 +170,11 @@ export function runItemCli(argv, { baseDir = BASE_DIR, now = () => Date.now(), s
 function noticeKind(command, outcome, flags, item) {
   if (command === 'outcome' && outcome === 'semi' && flags.confirmed === undefined) return 'approval';
   if (command === 'outcome' && outcome === 'manual' && flags.confirmed === undefined) return 'owner';
-  // 结掉：回复由 bot 发在原 thread（或私发给他）的，不再私聊他，只进每日简报——他在 thread 里看得到，
-  // 他确认后执行的、用他的 GitHub 账号做了 review 的都一样（Owner 2026-11-19）。
-  // 回复用的是他的账号、或者没有回复的：他确认后执行的、自动办完的、助理加了 --notify 的，告诉他。
-  if (command === 'close' && item && item.reply_as !== 'bot'
-    && (item.approved_at != null || flags.notify === true || item.outcome === 'auto')) return 'done';
+  // 结掉：显式加了 --notify 的（如先在原 thread 回复后异步新开 PR 等主人合入），即使 bot 已在原 thread 回过也通知主人。
+  // 未加 --notify 时，bot 已在原 thread（或私发给他）回过的不再私聊，只进每日简报（Owner 2026-11-19）；
+  // 回复用的是他的账号、或者没有回复的：他确认后执行的或自动办完的，告诉他。
+  if (command === 'close' && item
+    && (flags.notify === true || (item.reply_as !== 'bot' && (item.approved_at != null || item.outcome === 'auto')))) return 'done';
   return null;
 }
 
@@ -205,7 +205,8 @@ export async function runItemCommand(argv, options = {}) {
   if (kind) {
     let notice = 'failed';
     try {
-      const { output } = await runCli(['notify-item', id, '--kind', kind], options);
+      const notifyArgs = ['notify-item', id, '--kind', kind, ...(command === 'close' && flags.notify === true ? ['--mention'] : [])];
+      const { output } = await runCli(notifyArgs, options);
       notice = output.notice || 'failed';
       noticeTs = output.ts ?? null;
     } catch {}

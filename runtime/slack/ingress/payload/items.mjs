@@ -653,14 +653,21 @@ export function openItems(file, { now = () => Date.now() } = {}) {
       return one("SELECT channel, ts, kind FROM notices WHERE channel = ? AND ts = ? AND ts = thread_ts AND (kind IS NULL OR kind != 'private') ORDER BY sent_at LIMIT 1", thread.channel, thread.thread_ts);
     },
 
-    // 同一对话下已经发出的主楼状态卡（不含 private 交付消息）：同 thread 后续事项复用这张主楼卡，不再反复弹新卡。
+    // 同一对话下仍处于活跃（尚有未结事项）的主楼状态卡（不含 private 交付消息）：
+    // 同 thread 同一波活跃事项复用这张主楼卡，不再反复弹新卡；若旧卡下所有事项均已结单/已停，则新开主楼卡避免埋进旧楼。
     conversationHeadNotice(conversation) {
       return one(
         `SELECT n.channel, n.ts, n.thread_ts, n.item_id, n.kind
          FROM notices n
          JOIN items i ON i.id = n.item_id
          WHERE i.conversation = ? AND n.ts = n.thread_ts AND (n.kind IS NULL OR n.kind != 'private')
-         ORDER BY n.sent_at ASC LIMIT 1`,
+           AND EXISTS (
+             SELECT 1 FROM notices n2
+             JOIN items i2 ON i2.id = n2.item_id
+             WHERE n2.channel = n.channel AND n2.thread_ts = n.ts
+               AND i2.status NOT IN ('done', 'stopped')
+           )
+         ORDER BY n.sent_at DESC LIMIT 1`,
         conversation);
     },
 
