@@ -162,7 +162,8 @@ export function parseFeishuEvent(eventKey, rawLine) {
 }
 
 export function buildMeetingSummaryTask(meeting) {
-  const displayTopic = meeting.topic || `会议 ${meeting.meetingId}`;
+  const baseTopic = meeting.topic || `会议 ${meeting.meetingId}`;
+  const displayTopic = meeting.topic && meeting.startTime ? `${meeting.topic} (${meeting.startTime})` : baseTopic;
   const title = `飞书会议自动总结 · ${displayTopic}`;
   const metaLines = [
     `- meeting_id: \`${meeting.meetingId}\``,
@@ -329,7 +330,7 @@ export function createFeishuMeetingWatcher(options) {
     try {
       const prev = state.processed[meeting.meetingId];
       const { title, description } = buildMeetingSummaryTask(meeting);
-      const created = await multica.createTask(title, description);
+      const created = await multica.createTask(title, description, { allowDuplicate: true });
       state.processed[meeting.meetingId] = {
         triggeredAt: new Date(now()).toISOString(),
         source: meeting.trigger,

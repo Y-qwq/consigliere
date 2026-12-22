@@ -167,8 +167,8 @@ test('first boot seeds ready meetings without dispatching, leaves in-progress me
     };
 
     const multica = {
-      async createTask(title, description) {
-        createdTasks.push({ title, description });
+      async createTask(title, description, opts) {
+        createdTasks.push({ title, description, opts });
         return { id: '00000000-0000-0000-0000-000000000001', identifier: 'TASK-9999' };
       },
     };
@@ -196,7 +196,8 @@ test('first boot seeds ready meetings without dispatching, leaves in-progress me
     assert.equal(second.ok, true);
     assert.equal(second.triggered, 1);
     assert.equal(createdTasks.length, 1);
-    assert.match(createdTasks[0].title, /Live Sync/);
+    assert.equal(createdTasks[0].title, '飞书会议自动总结 · Live Sync (2026-12-18 10:00)');
+    assert.deepEqual(createdTasks[0].opts, { allowDuplicate: true });
     assert.match(createdTasks[0].description, /tell-owner/);
     assert.match(createdTasks[0].description, /m_ongoing/);
 
@@ -326,6 +327,15 @@ test('buildMeetingSummaryTask formats prompt with non-bridge instruction and tel
   assert.match(description, /tell-owner/);
   assert.match(description, /772045/);
   assert.match(description, /不下载原始音视频/);
+
+  const withTime = buildMeetingSummaryTask({
+    meetingId: '772046',
+    topic: 'Sprint Planning',
+    startTime: '2026-12-22 09:38',
+    noteId: 'n_2',
+    trigger: 'poll:vc+search',
+  });
+  assert.equal(withTime.title, '飞书会议自动总结 · Sprint Planning (2026-12-22 09:38)');
 });
 
 test('polling waits during grace window when only minute_token exists, then dispatches immediately once note_id arrives', async () => {

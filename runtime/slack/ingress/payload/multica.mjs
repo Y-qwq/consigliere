@@ -43,7 +43,9 @@ export function createMultica(settings, run = spawnCli) {
   async function call(args, input, list = false) {
     const result = await run(settings.cli, [...base, ...args], input);
     if (result.code !== 0) {
-      if (/not found/i.test(result.stderr || '') || /not found/i.test(result.stdout || '')) throw fail('MULTICA_NOT_FOUND');
+      const output = `${result.stderr || ''}\n${result.stdout || ''}`;
+      if (/not found/i.test(output)) throw fail('MULTICA_NOT_FOUND');
+      if (/duplicate|already exists/i.test(output)) throw fail('MULTICA_DUPLICATE');
       throw fail(result.timedOut ? 'MULTICA_TIMEOUT' : 'MULTICA_FAILED');
     }
     const body = parseJson(result.stdout || '', list);
@@ -53,8 +55,10 @@ export function createMultica(settings, run = spawnCli) {
   const mention = `[@${settings.agentName}](mention://agent/${settings.agentId})`;
   return {
     mention,
-    async createTask(title, description) {
-      const body = await call(['issue', 'create', '--title', title, '--assignee-id', settings.agentId, '--description-stdin', '--output', 'json'], description);
+    async createTask(title, description, { allowDuplicate = false } = {}) {
+      const args = ['issue', 'create', '--title', title, '--assignee-id', settings.agentId, '--description-stdin', '--output', 'json'];
+      if (allowDuplicate) args.push('--allow-duplicate');
+      const body = await call(args, description);
       if (!body.id || !UUID.test(body.id)) throw fail('MULTICA_BAD_OUTPUT');
       return { id: body.id, identifier: body.identifier || null };
     },

@@ -32,8 +32,11 @@ test('a task is created for Siri with the description on stdin, and a comment na
     'issue', 'create', '--title', 'synthetic title', '--assignee-id', AGENT, '--description-stdin', '--output', 'json']);
   assert.equal(calls[0].input, 'synthetic description');
   assert.equal(calls[0].file, '/fake/bin/multica');
+  await mc.createTask('synthetic dup', 'desc', { allowDuplicate: true });
+  assert.deepEqual(calls[1].args, ['--profile', 'fake-profile', '--workspace-id', 'fake-workspace',
+    'issue', 'create', '--title', 'synthetic dup', '--assignee-id', AGENT, '--description-stdin', '--output', 'json', '--allow-duplicate']);
   await mc.comment('00000000-0000-4000-8000-000000000001', `${mc.mention} synthetic`);
-  assert.equal(calls[1].input, `[@Siri](mention://agent/${AGENT}) synthetic`);
+  assert.equal(calls[2].input, `[@Siri](mention://agent/${AGENT}) synthetic`);
 });
 
 test('a comment can be added to the running turn; the result says what the platform did with it, and a blocked one is sent again as a normal comment', async () => {
@@ -74,14 +77,15 @@ test('a task has an active run when the run list is not empty; anything that is 
 test('a task that no longer exists is told apart from a failure, and neither carries the command output', async () => {
   const outputs = [
     { code: 1, stdout: '', stderr: 'The requested resource was not found. token xoxp-fake' },
+    { code: 1, stdout: '', stderr: 'active duplicate issue exists. token xoxp-fake' },
     { code: 1, stdout: '', stderr: 'connection refused to https://fake.invalid with token xoxp-fake' },
     { code: null, stdout: '', stderr: '', timedOut: true },
     { code: 0, stdout: 'no json here', stderr: '' },
   ];
   const mc = createMultica(SETTINGS, async () => outputs.shift());
   const codes = [];
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 5; i++) {
     try { await mc.getTask('00000000-0000-4000-8000-000000000001'); } catch (err) { codes.push(err.code); assert.ok(!err.message.includes('xoxp')); }
   }
-  assert.deepEqual(codes, ['MULTICA_NOT_FOUND', 'MULTICA_FAILED', 'MULTICA_TIMEOUT', 'MULTICA_BAD_OUTPUT']);
+  assert.deepEqual(codes, ['MULTICA_NOT_FOUND', 'MULTICA_DUPLICATE', 'MULTICA_FAILED', 'MULTICA_TIMEOUT', 'MULTICA_BAD_OUTPUT']);
 });
