@@ -258,30 +258,46 @@ const CONTAINER_ALLOWED_CHILDREN = new Set([
   'actions', 'context', 'divider', 'file', 'header', 'image', 'input', 'rich_text', 'section', 'table', 'video',
 ]);
 
-// 把常见行内 Markdown（[label](url)、`code`、**bold**、~~strike~~）转成 Slack rich_text_section elements。
+const EMOJI_SHORTCODE_RE = /(?<![A-Za-z0-9:]):([+-]1|[a-z0-9][a-z0-9_+-]{0,63}):(?![A-Za-z0-9:])/g;
+
+function pushStyledTextWithEmojis(elements, text, style = null) {
+  let last = 0;
+  for (const m of text.matchAll(EMOJI_SHORTCODE_RE)) {
+    if (m.index > last) {
+      elements.push(style ? { type: 'text', text: text.slice(last, m.index), style } : { type: 'text', text: text.slice(last, m.index) });
+    }
+    elements.push({ type: 'emoji', name: m[1] });
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) {
+    elements.push(style ? { type: 'text', text: text.slice(last), style } : { type: 'text', text: text.slice(last) });
+  }
+}
+
+// 把常见行内 Markdown（[label](url)、`code`、**bold**、~~strike~~、:emoji:）转成 Slack rich_text_section elements。
 function parseInlineRichText(str) {
   const input = String(str ?? '');
   const elements = [];
   const tokenRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~/g;
   let last = 0;
   for (const m of input.matchAll(tokenRe)) {
-    if (m.index > last) elements.push({ type: 'text', text: input.slice(last, m.index) });
+    if (m.index > last) pushStyledTextWithEmojis(elements, input.slice(last, m.index));
     if (m[1] !== undefined && m[2] !== undefined) {
       elements.push({ type: 'link', url: m[2], text: m[1] });
     } else if (m[3] !== undefined) {
       elements.push({ type: 'text', text: m[3], style: { code: true } });
     } else if (m[4] !== undefined) {
-      elements.push({ type: 'text', text: m[4], style: { bold: true } });
+      pushStyledTextWithEmojis(elements, m[4], { bold: true });
     } else if (m[5] !== undefined) {
-      elements.push({ type: 'text', text: m[5], style: { strike: true } });
+      pushStyledTextWithEmojis(elements, m[5], { strike: true });
     }
     last = m.index + m[0].length;
   }
-  if (last < input.length) elements.push({ type: 'text', text: input.slice(last) });
+  if (last < input.length) pushStyledTextWithEmojis(elements, input.slice(last));
   return elements.length ? elements : [{ type: 'text', text: input }];
 }
 
-const INLINE_MARKDOWN_RE = /\[[^\]]+\]\(https?:\/\/[^\s)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~/;
+const INLINE_MARKDOWN_RE = /\[[^\]]+\]\(https?:\/\/[^\s)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<![A-Za-z0-9:]):(?:[+-]1|[a-z0-9][a-z0-9_+-]{0,63}):(?![A-Za-z0-9:])/;
 
 // 把标准 Markdown 转成 Slack 原生 `rich_text` 块：支持段落、标题、无序/有序多级列表、引用块、代码块与行内样式。
 // 相比 Slack `markdown` 块，结构化 `rich_text` 不会因中文标点紧贴 `**加粗**` 出现星号外露。

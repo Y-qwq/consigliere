@@ -1821,11 +1821,25 @@ test('buildRichTextBlock, buildTableBlock, and buildContextBlock validate schema
   assert.equal(rt.block.elements[5].style, 'ordered');
   assert.equal(buildRichTextBlock('   ').error, 'INVALID_RICH_TEXT');
 
-  // 2) table: 纯文本用 raw_text，含行内 Markdown 的单元格自动转 rich_text。
+  // 1b) rich_text 与 table 里的 :emoji: shortcode 转成原生 emoji 元素，不误伤行内代码、时间戳或冒号标识符。
+  const rtEmoji = buildRichTextBlock(':bulb: **:rocket: 结论** `foo :bulb:` 12:30:45 a:b:c :+1:', { blockId: 'rt_emoji' });
+  assert.equal(rtEmoji.error, undefined);
+  assert.deepEqual(rtEmoji.block.elements[0].elements, [
+    { type: 'emoji', name: 'bulb' },
+    { type: 'text', text: ' ' },
+    { type: 'emoji', name: 'rocket' },
+    { type: 'text', text: ' 结论', style: { bold: true } },
+    { type: 'text', text: ' ' },
+    { type: 'text', text: 'foo :bulb:', style: { code: true } },
+    { type: 'text', text: ' 12:30:45 a:b:c ' },
+    { type: 'emoji', name: '+1' },
+  ]);
+
+  // 2) table: 纯文本用 raw_text，含行内 Markdown 或 :emoji: 的单元格自动转 rich_text。
   const tbl = buildTableBlock({
     headers: ['仓库', '状态', '说明'],
     rows: [
-      ['[repo-a #1](https://example.com/1)', '✅ 通过', '**无阻塞** 项'],
+      ['[repo-a #1](https://example.com/1)', ':white_check_mark: 通过', '**无阻塞** 项'],
       ['repo-b', '🟡 待修', '纯文本说明'],
     ],
     align: ['left', 'center', 'left'],
@@ -1835,6 +1849,8 @@ test('buildRichTextBlock, buildTableBlock, and buildContextBlock validate schema
   assert.equal(tbl.block.rows.length, 3);
   assert.equal(tbl.block.rows[0][0].type, 'raw_text');
   assert.equal(tbl.block.rows[1][0].type, 'rich_text');
+  assert.equal(tbl.block.rows[1][1].type, 'rich_text');
+  assert.deepEqual(tbl.block.rows[1][1].elements[0].elements[0], { type: 'emoji', name: 'white_check_mark' });
   assert.equal(tbl.block.rows[1][2].type, 'rich_text');
   assert.equal(tbl.block.rows[2][0].type, 'raw_text');
   assert.equal(tbl.block.column_settings[1].align, 'center');
