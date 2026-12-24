@@ -10,9 +10,11 @@ import {
   buildMeetingSummaryTask,
   createFeishuMeetingWatcher,
   formatDateInZone,
+  getRecordKey,
   parseCliJson,
   parseFeishuEvent,
   parseMeetingTimeMs,
+  parseMinuteStartTime,
   readFeishuMeetingConfig,
 } from '../payload/feishu-meeting.mjs';
 
@@ -61,7 +63,7 @@ test('readFeishuMeetingConfig returns null when disabled and applies defaults wh
   assert.equal(cfg.agentId, null);
 });
 
-test('parseFeishuEvent parses meeting-sourced note and minute events and ignores non-meeting uploads', () => {
+test('parseFeishuEvent parses both meeting-sourced and standalone recording note/minute events', () => {
   const noteLine = JSON.stringify({
     type: 'vc.note.generated_v1',
     event_id: 'evt_note_1',
@@ -77,6 +79,7 @@ test('parseFeishuEvent parses meeting-sourced note and minute events and ignores
     noteToken: 'fixture_note_doc_001',
     verbatimToken: 'fixture_verbatim_doc_001',
     minuteToken: null,
+    minuteUrl: null,
     topic: null,
     startTime: null,
     endTime: null,
@@ -84,13 +87,29 @@ test('parseFeishuEvent parses meeting-sourced note and minute events and ignores
     trigger: 'event:vc.note.generated_v1',
   });
 
-  // Non-meeting local upload should be ignored
+  // Non-meeting recording / upload note event (note_source absent) should be parsed with meetingId: null
   const uploadNote = JSON.stringify({
     type: 'vc.note.generated_v1',
     event_id: 'evt_note_2',
     note_id: '7720002',
+    note_token: 'fixture_note_doc_002',
   });
-  assert.equal(parseFeishuEvent('vc.note.generated_v1', uploadNote), null);
+  assert.deepEqual(parseFeishuEvent('vc.note.generated_v1', uploadNote), {
+    meetingId: null,
+    noteId: '7720002',
+    noteToken: 'fixture_note_doc_002',
+    verbatimToken: null,
+    minuteToken: null,
+    minuteUrl: null,
+    topic: null,
+    startTime: null,
+    endTime: null,
+    eventId: 'evt_note_2',
+    trigger: 'event:vc.note.generated_v1',
+  });
+
+  // Missing note_id is ignored
+  assert.equal(parseFeishuEvent('vc.note.generated_v1', JSON.stringify({ type: 'vc.note.generated_v1' })), null);
 
   const minuteLine = JSON.stringify({
     type: 'minutes.minute.generated_v1',
@@ -106,10 +125,32 @@ test('parseFeishuEvent parses meeting-sourced note and minute events and ignores
     noteToken: null,
     verbatimToken: null,
     minuteToken: 'fixture_minute_001',
+    minuteUrl: null,
     topic: 'Weekly Sync',
     startTime: null,
     endTime: null,
     eventId: 'evt_min_1',
+    trigger: 'event:minutes.minute.generated_v1',
+  });
+
+  // Non-meeting recording / upload minute event (minute_source absent)
+  const standaloneMin = JSON.stringify({
+    type: 'minutes.minute.generated_v1',
+    event_id: 'evt_min_2',
+    minute_token: 'fixture_minute_002',
+    title: 'Voice Note',
+  });
+  assert.deepEqual(parseFeishuEvent('minutes.minute.generated_v1', standaloneMin), {
+    meetingId: null,
+    noteId: null,
+    noteToken: null,
+    verbatimToken: null,
+    minuteToken: 'fixture_minute_002',
+    minuteUrl: null,
+    topic: 'Voice Note',
+    startTime: null,
+    endTime: null,
+    eventId: 'evt_min_2',
     trigger: 'event:minutes.minute.generated_v1',
   });
 
@@ -497,7 +538,7 @@ test('realtime minute event defers dispatch so subsequent note event wins withou
       type: 'minutes.minute.generated_v1',
       event_id: 'e_min_first',
       minute_token: 'fixture_min_first',
-      title: 'Design Review',
+      title: 'Weekly Sync',
       minute_source: { source_type: 'meeting', source_entity_id: 'm_ev_race' },
     })}\n`);
     await new Promise((r) => setTimeout(r, 20));
@@ -516,6 +557,404 @@ test('realtime minute event defers dispatch so subsequent note event wins withou
     assert.match(createdTasks[0].description, /note_id: `n_ev_second`/);
 
     await watcher.stop();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildMeetingSummaryTask formats standalone recording tasks without vc +detail', () => {
+  assert.equal(parseMinuteStartTime({ meta_data: { description: '所有者: Owner 开始时间: 2026.12.24 10:52:28 时长: 10 分 43 秒' } }), '2026-12-24 10:52');
+  assert.equal(getRecordKey({ meetingId: null, noteId: 'n_rec_1', minuteToken: 'min_1' }), 'note:n_rec_1');
+  assert.equal(getRecordKey({ meetingId: null, noteId: null, minuteToken: 'min_1' }), 'minute:min_1');
+
+  const withNote = buildMeetingSummaryTask({
+    meetingId: null,
+    topic: 'Product Brainstorm',
+    startTime: '2026-12-24 10:52',
+    noteId: 'n_rec_1',
+    minuteToken: 'fixture_min_rec_1',
+    minuteUrl: 'https://example.feishu.cn/minutes/fixture_min_rec_1',
+    trigger: 'poll:minutes+search',
+  });
+  assert.equal(withNote.title, '飞书录音自动总结 · Product Brainstorm (2026-12-24 10:52)');
+  assert.match(withNote.description, /不要调用 `vc \+detail`/);
+  assert.match(withNote.description, /note \+detail --note-id "n_rec_1"/);
+  assert.match(withNote.description, /录音总结｜<主题>/);
+
+  const minuteOnly = buildMeetingSummaryTask({
+    meetingId: null,
+    topic: null,
+    noteId: null,
+    minuteToken: 'fixture_min_only',
+    trigger: 'event:minutes.minute.generated_v1',
+  });
+  assert.equal(minuteOnly.title, '飞书录音自动总结 · 妙记 fixture_min_only');
+  assert.match(minuteOnly.description, /minutes \+detail --minute-tokens "fixture_min_only"/);
+});
+
+test('pollOnce discovers standalone recordings, skips processing and VC-linked minutes, and tolerates minutes search failures', async () => {
+  const dir = makeTempDir();
+  try {
+    const stateFile = path.join(dir, 'feishu-meetings.json');
+    fs.writeFileSync(stateFile, JSON.stringify({
+      version: 1,
+      seededAt: '2026-12-18T00:00:00Z',
+      processed: {
+        m_vc_done: {
+          triggeredAt: '2026-12-24T02:55:00Z',
+          source: 'poll:vc+search',
+          topic: 'Weekly Sync',
+          noteId: 'n_vc_done',
+          minuteToken: 'fixture_min_vc_done',
+        },
+      },
+    }));
+
+    const createdTasks = [];
+    const runCli = async (_bin, args) => {
+      if (args[0] === 'vc' && args[1] === '+search') {
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, items: [{ id: 'm_vc_done' }, { id: 'm_vc_grace' }] } }), stderr: '' };
+      }
+      if (args[0] === 'vc' && args[1] === '+detail') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              meetings: [
+                // In grace window (ended 1 min ago, no note_id yet): VC owns this minute_token
+                { meeting_id: 'm_vc_grace', topic: 'Just Ended VC', start_time: '2026-12-24 10:30', end_time: '2026-12-24 11:00', note_id: '', minute_token: 'fixture_min_vc_grace' },
+              ],
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'minutes' && args[1] === '+search') {
+        assert.ok(args.includes('--owner-ids') && args.includes('me'));
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              has_more: false,
+              items: [
+                {
+                  token: 'fixture_min_vc_done',
+                  meta_data: { description: '所有者: Owner 开始时间: 2026.12.24 09:26:46 时长: 1 小时' },
+                },
+                {
+                  token: 'fixture_min_vc_grace',
+                  meta_data: { description: '所有者: Owner 开始时间: 2026.12.24 10:30:00 时长: 30 分' },
+                },
+                {
+                  token: 'fixture_min_rec_ok',
+                  meta_data: {
+                    app_link: 'https://example.feishu.cn/minutes/fixture_min_rec_ok',
+                    description: '所有者: Owner 开始时间: 2026.12.24 10:52:28 时长: 10 分 43 秒',
+                  },
+                },
+                {
+                  token: 'fixture_min_empty',
+                  meta_data: { description: '所有者: Owner 开始时间: 2026.12.24 10:55:00 时长: 0 秒' },
+                },
+              ],
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'minutes' && args[1] === '+detail') {
+        const tokens = args[args.indexOf('--minute-tokens') + 1].split(',');
+        assert.deepEqual(tokens, ['fixture_min_rec_ok', 'fixture_min_empty']);
+        return {
+          code: 0,
+          stdout: `[minutes +detail] done\n${JSON.stringify({
+            ok: true,
+            data: {
+              minutes: [
+                { minute_token: 'fixture_min_rec_ok', title: 'Mobile Audio Discussion', note_id: 'n_rec_ok' },
+                { minute_token: 'fixture_min_empty', status: 'processing', title: '', note_id: '', error: 'minute metadata is still being generated' },
+              ],
+            },
+          })}`,
+          stderr: '',
+        };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const multica = {
+      async createTask(title, description) {
+        createdTasks.push({ title, description });
+        return { id: '00000000-0000-0000-0000-000000000040', identifier: 'TASK-10040' };
+      },
+    };
+
+    const settings = readFeishuMeetingConfig({
+      feishuMeeting: { enabled: true, stateFile, events: [], timezone: 'Asia/Singapore', minuteFallbackGraceMinutes: 15 },
+    }, dir);
+    const watcher = createFeishuMeetingWatcher({
+      settings,
+      multica,
+      runCli,
+      now: () => Date.parse('2026-12-24T03:01:00Z'), // 11:01 SG
+      logger: silentLogger,
+    });
+
+    const res = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(res.ok, true);
+    assert.equal(res.triggered, 1);
+    assert.equal(createdTasks.length, 1);
+    assert.equal(createdTasks[0].title, '飞书录音自动总结 · Mobile Audio Discussion (2026-12-24 10:52)');
+    assert.match(createdTasks[0].description, /note_id: `n_rec_ok`/);
+    assert.match(createdTasks[0].description, /fixture_min_rec_ok/);
+
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(saved.processed['note:n_rec_ok'].kind, 'recording');
+    assert.equal(saved.processed['note:n_rec_ok'].minuteToken, 'fixture_min_rec_ok');
+
+    // Second poll: only fixture_min_empty remains (returns code=1 processing) -> still ok:true, triggered:0
+    const processingOnlyWatcher = createFeishuMeetingWatcher({
+      settings,
+      multica,
+      runCli: async (_bin, args) => {
+        if (args[0] === 'vc' && args[1] === '+search') {
+          return { code: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, items: [] } }), stderr: '' };
+        }
+        if (args[0] === 'minutes' && args[1] === '+search') {
+          return { code: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, items: [{ token: 'fixture_min_empty' }] } }), stderr: '' };
+        }
+        if (args[0] === 'minutes' && args[1] === '+detail') {
+          return {
+            code: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              data: { minutes: [{ minute_token: 'fixture_min_empty', status: 'processing', title: '', note_id: '', error: 'still processing' }] },
+            }),
+            stderr: '',
+          };
+        }
+        return { code: 1, stdout: '', stderr: 'unexpected' };
+      },
+      now: () => Date.parse('2026-12-24T03:06:00Z'),
+      logger: silentLogger,
+    });
+    const res2 = await processingOnlyWatcher.pollOnce({ seedIfFresh: false });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.triggered, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('standalone realtime note event deduplicates with subsequent minutes poll and minute fallback event', async () => {
+  const dir = makeTempDir();
+  try {
+    const stateFile = path.join(dir, 'feishu-meetings.json');
+    fs.writeFileSync(stateFile, JSON.stringify({ version: 1, seededAt: '2026-12-24T00:00:00Z', processed: {} }));
+
+    const spawned = new Map();
+    const spawnFn = (_bin, args) => {
+      const child = makeFakeChild();
+      spawned.set(args[2], child);
+      return child;
+    };
+
+    const createdTasks = [];
+    const multica = {
+      async createTask(title, description) {
+        createdTasks.push({ title, description });
+        return { id: '00000000-0000-0000-0000-000000000050', identifier: 'TASK-10050' };
+      },
+    };
+
+    const runCli = async (_bin, args) => {
+      if (args[0] === 'vc' && args[1] === '+search') {
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, items: [] } }), stderr: '' };
+      }
+      if (args[0] === 'minutes' && args[1] === '+search') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: { has_more: false, items: [{ token: 'fixture_min_standalone' }] },
+          }),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'minutes' && args[1] === '+detail') {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: { minutes: [{ minute_token: 'fixture_min_standalone', title: 'Walk & Talk', note_id: 'n_standalone_1' }] },
+          }),
+          stderr: '',
+        };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const settings = readFeishuMeetingConfig({
+      feishuMeeting: { enabled: true, stateFile, pollIntervalMinutes: 0, minuteFallbackGraceMinutes: 0 },
+    }, dir);
+    const watcher = createFeishuMeetingWatcher({ settings, multica, spawnFn, runCli, logger: silentLogger });
+    await watcher.start();
+
+    const noteChild = spawned.get('vc.note.generated_v1');
+    const minChild = spawned.get('minutes.minute.generated_v1');
+
+    // Standalone note event arrives first (no note_source) -> dispatches once under note:n_standalone_1
+    noteChild.stdout.write(`${JSON.stringify({
+      type: 'vc.note.generated_v1',
+      event_id: 'e_rec_note',
+      note_id: 'n_standalone_1',
+      note_token: 'fixture_doc_rec_1',
+    })}\n`);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(createdTasks.length, 1);
+    assert.match(createdTasks[0].title, /飞书录音自动总结/);
+
+    // Standalone minute event arrives next (even with grace=0) -> resolves note_id via minutes +detail, sees note:n_standalone_1 already done, skips & backfills minuteToken
+    minChild.stdout.write(`${JSON.stringify({
+      type: 'minutes.minute.generated_v1',
+      event_id: 'e_rec_min',
+      minute_token: 'fixture_min_standalone',
+      title: 'Walk & Talk',
+    })}\n`);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(createdTasks.length, 1);
+
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(saved.processed['note:n_standalone_1'].minuteToken, 'fixture_min_standalone');
+
+    // Subsequent poll also skips without duplicating
+    const pollRes = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(pollRes.ok, true);
+    assert.equal(pollRes.triggered, 0);
+    assert.equal(createdTasks.length, 1);
+
+    await watcher.stop();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('standalone minute-only waits grace period via first-seen, upgrades once when note_id arrives, and initial seed skips existing recordings', async () => {
+  const dir = makeTempDir();
+  try {
+    const stateFile = path.join(dir, 'feishu-meetings.json');
+    let currentNow = Date.parse('2026-12-24T03:00:00Z');
+    let detailPhase = 0;
+    const createdTasks = [];
+
+    const runCli = async (_bin, args) => {
+      if (args[0] === 'vc' && args[1] === '+search') {
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, items: [] } }), stderr: '' };
+      }
+      if (args[0] === 'minutes' && args[1] === '+search') {
+        const items = detailPhase === 0
+          ? [{ token: 'fixture_min_old_seed' }]
+          : [{ token: 'fixture_min_old_seed' }, { token: 'fixture_min_new_rec' }];
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, items } }), stderr: '' };
+      }
+      if (args[0] === 'minutes' && args[1] === '+detail') {
+        const tokens = args[args.indexOf('--minute-tokens') + 1].split(',');
+        const minutes = tokens.map((t) => {
+          if (t === 'fixture_min_old_seed') return { minute_token: t, title: 'Old Voice Memo', note_id: 'n_old_seed' };
+          if (detailPhase < 3) return { minute_token: t, title: 'New Voice Memo', note_id: '' };
+          return { minute_token: t, title: 'New Voice Memo', note_id: 'n_new_late' };
+        });
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { minutes } }), stderr: '' };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const multica = {
+      async createTask(title, description) {
+        createdTasks.push({ title, description });
+        return { id: `00000000-0000-0000-0000-00000000006${createdTasks.length}`, identifier: `TASK-1006${createdTasks.length}` };
+      },
+    };
+
+    const settings = readFeishuMeetingConfig({
+      feishuMeeting: { enabled: true, stateFile, events: [], minuteFallbackGraceMinutes: 15 },
+    }, dir);
+    const watcher = createFeishuMeetingWatcher({ settings, multica, runCli, now: () => currentNow, logger: silentLogger });
+
+    // Phase 0: initial seed skips fixture_min_old_seed
+    const rSeed = await watcher.pollOnce({ seedIfFresh: true });
+    assert.equal(rSeed.ok, true);
+    assert.equal(rSeed.seeded, 1);
+    assert.equal(createdTasks.length, 0);
+
+    // Phase 1: new minute-only recording first seen -> waits grace period
+    detailPhase = 1;
+    const r1 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r1.triggered, 0);
+
+    // Phase 2: 16 minutes later, still no note_id -> triggers minute-only fallback
+    detailPhase = 2;
+    currentNow += 16 * 60 * 1000;
+    const r2 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r2.triggered, 1);
+    assert.equal(createdTasks.length, 1);
+    assert.match(createdTasks[0].description, /minutes \+detail --minute-tokens "fixture_min_new_rec"/);
+
+    // Phase 3: note_id arrives later -> upgrades in-place once
+    detailPhase = 3;
+    currentNow += 5 * 60 * 1000;
+    const r3 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r3.triggered, 1);
+    assert.equal(createdTasks.length, 2);
+    assert.match(createdTasks[1].description, /note \+detail --note-id "n_new_late"/);
+
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(saved.processed['minute:fixture_min_new_rec'].noteId, 'n_new_late');
+    assert.equal(saved.processed['minute:fixture_min_new_rec'].upgradedFromMinuteFallback, true);
+
+    // Phase 4: subsequent poll skips
+    const r4 = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(r4.triggered, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('minutes search failure does not block VC meeting polling', async () => {
+  const dir = makeTempDir();
+  try {
+    const stateFile = path.join(dir, 'feishu-meetings.json');
+    fs.writeFileSync(stateFile, JSON.stringify({ version: 1, seededAt: '2026-12-24T00:00:00Z', processed: {} }));
+    const createdTasks = [];
+
+    const runCli = async (_bin, args) => {
+      if (args[0] === 'vc' && args[1] === '+search') {
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { has_more: false, items: [{ id: 'm_vc_ok' }] } }), stderr: '' };
+      }
+      if (args[0] === 'vc' && args[1] === '+detail') {
+        return { code: 0, stdout: JSON.stringify({ ok: true, data: { meetings: [{ meeting_id: 'm_vc_ok', topic: 'VC Still Works', note_id: 'n_vc_ok' }] } }), stderr: '' };
+      }
+      if (args[0] === 'minutes' && args[1] === '+search') {
+        return { code: 3, stdout: '', stderr: '{"ok":false,"error":{"type":"auth","subtype":"missing_scope"}}' };
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const multica = {
+      async createTask(title, description) {
+        createdTasks.push({ title, description });
+        return { id: '00000000-0000-0000-0000-000000000070', identifier: 'TASK-10070' };
+      },
+    };
+    const settings = readFeishuMeetingConfig({ feishuMeeting: { enabled: true, stateFile, events: [] } }, dir);
+    const watcher = createFeishuMeetingWatcher({ settings, multica, runCli, logger: silentLogger });
+    const res = await watcher.pollOnce({ seedIfFresh: false });
+    assert.equal(res.ok, true);
+    assert.equal(res.triggered, 1);
+    assert.equal(createdTasks.length, 1);
+    assert.match(createdTasks[0].title, /VC Still Works/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -1,8 +1,8 @@
-// 飞书会议自动总结触发器（实时事件 + 定时轮询兜底）。
-// 实时层：通过 `lark-cli event consume <EventKey> --as user` 长连接监听智能纪要（主）与妙记（可选兜底）生成事件；
-// 兜底层：按间隔（及休眠唤醒后）通过 `lark-cli vc +search` + `vc +detail` 补扫漏掉的会议；
+// 飞书会议与录音自动总结触发器（实时事件 + 定时轮询兜底）。
+// 实时层：通过 `lark-cli event consume <EventKey> --as user` 长连接监听智能纪要（主）与妙记（可选兜底）生成事件（涵盖视频会议与非会议手机录音/本地上传）；
+// 兜底层：按间隔（及休眠唤醒后）通过 `lark-cli vc +search` + `vc +detail` 补扫会议，并通过 `lark-cli minutes +search --owner-ids me` + `minutes +detail` 补扫本人名下的非会议录音/独立妙记；
 // 以智能纪要/逐字稿（note_id）为主触发源，仅存在录制妙记（minute_token）时先等待宽限期再兜底，避免无权妙记抢跑并吞掉随后生成的 note_id。
-// 去重后为每场有产物的会议创建一条 Multica 任务，由助理拉取纪要/逐字稿总结后通过 `slack-cli.mjs tell-owner` 发到主人私聊。
+// 跨 meeting_id / note_id / minute_token 去重后，为每场有产物的会议或录音创建一条 Multica 任务，由助理拉取纪要/逐字稿总结后通过 `slack-cli.mjs tell-owner` 发到主人私聊。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -118,7 +118,41 @@ export function parseMeetingTimeMs(timeStr, timeZone = DEFAULT_TIMEZONE) {
   return Number.isFinite(result) ? result : null;
 }
 
-// 解析 `lark-cli event consume` 输出的一行 NDJSON，只接收来源为 meeting 的纪要/妙记事件。
+// 从 `minutes +search` 的 description / display_info 提取开始时间（YYYY-MM-DD HH:MM），仅作标题展示。
+export function parseMinuteStartTime(item) {
+  const text = nonEmpty(item?.meta_data?.description) || nonEmpty(item?.display_info);
+  if (!text) return null;
+  const m = text.match(/(\d{4})[.\-/](\d{2})[.\-/](\d{2})\s+(\d{2}):(\d{2})/);
+  if (!m) return null;
+  return `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
+}
+
+export function getRecordKey(record) {
+  const meetingId = nonEmpty(record?.meetingId);
+  if (meetingId) return meetingId;
+  const noteId = nonEmpty(record?.noteId);
+  if (noteId) return `note:${noteId}`;
+  const minuteToken = nonEmpty(record?.minuteToken);
+  if (minuteToken) return `minute:${minuteToken}`;
+  return null;
+}
+
+function getIdentityKeys(recordOrId) {
+  if (typeof recordOrId === 'string') {
+    const id = nonEmpty(recordOrId);
+    return id ? [id] : [];
+  }
+  const keys = [];
+  const meetingId = nonEmpty(recordOrId?.meetingId);
+  const noteId = nonEmpty(recordOrId?.noteId);
+  const minuteToken = nonEmpty(recordOrId?.minuteToken);
+  if (meetingId) keys.push(meetingId);
+  if (noteId) keys.push(`note:${noteId}`);
+  if (minuteToken) keys.push(`minute:${minuteToken}`);
+  return keys;
+}
+
+// 解析 `lark-cli event consume` 输出的一行 NDJSON，支持视频会议与非会议录音/上传的纪要与妙记事件。
 export function parseFeishuEvent(eventKey, rawLine) {
   const line = typeof rawLine === 'string' ? rawLine.trim() : '';
   if (!line || !line.startsWith('{')) return null;
@@ -127,14 +161,17 @@ export function parseFeishuEvent(eventKey, rawLine) {
   if (!payload || typeof payload !== 'object') return null;
   const type = nonEmpty(payload.type) || eventKey;
   if (type === 'vc.note.generated_v1') {
+    const noteId = nonEmpty(payload.note_id);
+    if (!noteId) return null;
     const src = payload.note_source;
-    if (!src || src.source_type !== 'meeting' || !nonEmpty(src.source_entity_id)) return null;
+    const meetingId = src && src.source_type === 'meeting' ? nonEmpty(src.source_entity_id) : null;
     return {
-      meetingId: src.source_entity_id.trim(),
-      noteId: nonEmpty(payload.note_id),
+      meetingId,
+      noteId,
       noteToken: nonEmpty(payload.note_token),
       verbatimToken: nonEmpty(payload.verbatim_token),
       minuteToken: null,
+      minuteUrl: null,
       topic: null,
       startTime: null,
       endTime: null,
@@ -143,14 +180,17 @@ export function parseFeishuEvent(eventKey, rawLine) {
     };
   }
   if (type === 'minutes.minute.generated_v1') {
+    const minuteToken = nonEmpty(payload.minute_token);
+    if (!minuteToken) return null;
     const src = payload.minute_source;
-    if (!src || src.source_type !== 'meeting' || !nonEmpty(src.source_entity_id)) return null;
+    const meetingId = src && src.source_type === 'meeting' ? nonEmpty(src.source_entity_id) : null;
     return {
-      meetingId: src.source_entity_id.trim(),
+      meetingId,
       noteId: null,
       noteToken: null,
       verbatimToken: null,
-      minuteToken: nonEmpty(payload.minute_token),
+      minuteToken,
+      minuteUrl: null,
       topic: nonEmpty(payload.title),
       startTime: null,
       endTime: null,
@@ -162,6 +202,57 @@ export function parseFeishuEvent(eventKey, rawLine) {
 }
 
 export function buildMeetingSummaryTask(meeting) {
+  const isMeeting = Boolean(nonEmpty(meeting?.meetingId));
+  if (!isMeeting) {
+    const baseTopic = meeting.topic
+      || (meeting.noteId ? `纪要 ${meeting.noteId}` : `妙记 ${meeting.minuteToken}`);
+    const displayTopic = meeting.topic && meeting.startTime ? `${meeting.topic} (${meeting.startTime})` : baseTopic;
+    const title = `飞书录音自动总结 · ${displayTopic}`;
+    const metaLines = [
+      '- 类型：非会议录音 / 独立妙记（无 `meeting_id`）',
+      meeting.topic ? `- 主题：${meeting.topic}` : null,
+      meeting.startTime ? `- 时间：${meeting.startTime}${meeting.endTime ? ` ~ ${meeting.endTime}` : ''}` : null,
+      meeting.noteId ? `- note_id: \`${meeting.noteId}\`` : null,
+      meeting.noteToken ? `- note_doc_token: \`${meeting.noteToken}\`` : null,
+      meeting.verbatimToken ? `- verbatim_doc_token: \`${meeting.verbatimToken}\`` : null,
+      meeting.minuteToken ? `- minute_token: \`${meeting.minuteToken}\`` : null,
+      meeting.minuteUrl ? `- 妙记链接：${meeting.minuteUrl}` : null,
+      `- 触发来源：\`${meeting.trigger}\``,
+    ].filter(Boolean);
+
+    const fetchStep = meeting.noteId
+      ? [
+          `   - 这是非会议录音/独立妙记，**无 \`meeting_id\`，不要调用 \`vc +detail\`**。`,
+          `   - 直接运行 \`lark-cli note +detail --note-id "${meeting.noteId}" --as user --format json\` 获取 \`note_doc_token\`、\`verbatim_doc_token\` 与 \`note_display_type\`，再用 \`lark-cli docs +fetch --doc "<note_doc_token>" --doc-format markdown --as user\` 读智能纪要正文（必要时按 \`note_display_type\` 读逐字稿）。`,
+        ]
+      : [
+          `   - 这是非会议录音/独立妙记，**无 \`meeting_id\`，不要调用 \`vc +detail\`**。`,
+          `   - 先运行 \`lark-cli minutes +detail --minute-tokens "${meeting.minuteToken}" --as user --format json\` 核查是否已补出 \`note_id\`；若有则走 \`note +detail\` → \`docs +fetch\` 链路；若确实无 \`note_id\` 再运行 \`lark-cli minutes +detail --minute-tokens "${meeting.minuteToken}" --summary --todo --transcript --output-dir ./transcripts --as user\` 拉取文字记录，不下载原始音视频。`,
+        ];
+
+    const description = [
+      '这是飞书会议与录音自动总结触发器（`feishu-meeting`）自动创建的任务，**不是 Slack bridge 对话任务**：无需运行 `item-cli.mjs`，也不要调用 `slack-cli.mjs reply-item`。',
+      '',
+      '## 录音信息',
+      ...metaLines,
+      '',
+      '## 执行步骤',
+      '1. 按 `lark-meeting` skill 使用 `--as user` 拉取本段录音的完整纪要/文字记录：',
+      ...fetchStep,
+      '   - 用 `lark-cli drive metas batch_query` 拿到纪要文档链接（有则与妙记链接一并附在总结末尾）。',
+      '2. 基于录音内容提炼结构化中文总结，包含：',
+      '   - **核心结论与决定**',
+      '   - **Action Items**（负责人 + 事项 + 截止时间，没有则写“无明确行动项”）',
+      '   - **关键讨论与待确认/风险**',
+      '   - 原纪要 / 妙记链接',
+      '3. 通过 `$NODE $ASSISTANT_HOME/slack-cli.mjs tell-owner --topic "录音总结｜<主题>" --summary "<1-2 句核心结论>" --rich-text --body-stdin <<\'EOF\' ... EOF` 把总结发到 主人的助理 Bot 私聊（主楼展示摘要，完整正文自动沉进 thread，避免刷屏）。',
+      '4. 若讨论结论直接涉及 `~/Brain` 中已有的活跃现场，可按 Brain 规则顺带更新；无关则不强行新建现场。',
+      '5. 在本任务下回复已完成并附上简短结果，将本任务状态设为 `done`。',
+    ].join('\n');
+
+    return { title, description };
+  }
+
   const baseTopic = meeting.topic || `会议 ${meeting.meetingId}`;
   const displayTopic = meeting.topic && meeting.startTime ? `${meeting.topic} (${meeting.startTime})` : baseTopic;
   const title = `飞书会议自动总结 · ${displayTopic}`;
@@ -280,10 +371,42 @@ export function createFeishuMeetingWatcher(options) {
     return mins * 60 * 1000;
   }
 
-  function isProcessed(meetingId, { hasNote = false } = {}) {
-    if (inFlight.has(meetingId)) return true;
-    const entry = state.processed[meetingId];
-    if (!entry) return false;
+  function findProcessedEntry(recordOrId) {
+    if (typeof recordOrId === 'string') {
+      const id = nonEmpty(recordOrId);
+      if (!id) return null;
+      return state.processed[id] ? { key: id, entry: state.processed[id] } : null;
+    }
+    const meetingId = nonEmpty(recordOrId?.meetingId);
+    const noteId = nonEmpty(recordOrId?.noteId);
+    const minuteToken = nonEmpty(recordOrId?.minuteToken);
+    if (meetingId && state.processed[meetingId]) {
+      return { key: meetingId, entry: state.processed[meetingId] };
+    }
+    if (noteId && state.processed[`note:${noteId}`]) {
+      return { key: `note:${noteId}`, entry: state.processed[`note:${noteId}`] };
+    }
+    if (minuteToken && state.processed[`minute:${minuteToken}`]) {
+      return { key: `minute:${minuteToken}`, entry: state.processed[`minute:${minuteToken}`] };
+    }
+    for (const [key, entry] of Object.entries(state.processed)) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (meetingId && key === meetingId) return { key, entry };
+      if (noteId && entry.noteId === noteId) return { key, entry };
+      if (minuteToken && entry.minuteToken === minuteToken) return { key, entry };
+    }
+    return null;
+  }
+
+  function isInFlight(recordOrId) {
+    return getIdentityKeys(recordOrId).some((k) => inFlight.has(k));
+  }
+
+  function isProcessed(recordOrId, { hasNote = false } = {}) {
+    if (isInFlight(recordOrId)) return true;
+    const found = findProcessedEntry(recordOrId);
+    if (!found) return false;
+    const { entry } = found;
     if (entry.seeded === true) return true;
     if (nonEmpty(entry.noteId)) return true;
     // 此前仅靠 minute_token 兜底触发过：若现在拿到 note_id，允许升级补跑一次；否则不重复兜底。
@@ -298,22 +421,38 @@ export function createFeishuMeetingWatcher(options) {
     return entry.seeded !== true && !nonEmpty(entry.noteId);
   }
 
-  function cancelMinuteFallback(meetingId) {
-    const timer = minuteFallbackTimers.get(meetingId);
-    if (timer) {
-      clearTimeout(timer);
-      minuteFallbackTimers.delete(meetingId);
+  function shouldInspectMinuteInPoll(minuteToken) {
+    if (inFlight.has(`minute:${minuteToken}`)) return false;
+    const found = findProcessedEntry({ minuteToken });
+    if (!found) return true;
+    return found.entry.seeded !== true && !nonEmpty(found.entry.noteId);
+  }
+
+  function cancelMinuteFallback(recordOrId) {
+    for (const key of getIdentityKeys(recordOrId)) {
+      const timer = minuteFallbackTimers.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        minuteFallbackTimers.delete(key);
+      }
     }
   }
 
-  function isMinuteFallbackReady(meeting, nowMs) {
+  function clearFirstSeen(recordOrId) {
+    for (const key of getIdentityKeys(recordOrId)) {
+      minuteOnlyFirstSeen.delete(key);
+    }
+  }
+
+  function isMinuteFallbackReady(record, nowMs) {
     const graceMs = getMinuteGraceMs();
     if (graceMs <= 0) return true;
-    const endMs = parseMeetingTimeMs(meeting?.end_time, settings.timezone);
+    const endMs = parseMeetingTimeMs(record?.end_time ?? record?.endTime, settings.timezone);
     if (endMs !== null) {
       return nowMs - endMs >= graceMs;
     }
-    const id = meeting.meeting_id.trim();
+    const id = nonEmpty(record?.meeting_id) || getRecordKey(record);
+    if (!id) return false;
     if (!minuteOnlyFirstSeen.has(id)) {
       minuteOnlyFirstSeen.set(id, nowMs);
       return false;
@@ -322,18 +461,23 @@ export function createFeishuMeetingWatcher(options) {
   }
 
   async function dispatchMeeting(meeting) {
+    const recordKey = getRecordKey(meeting);
     const hasNote = Boolean(nonEmpty(meeting?.noteId));
-    if (!meeting?.meetingId || isProcessed(meeting.meetingId, { hasNote })) return { skipped: true };
-    cancelMinuteFallback(meeting.meetingId);
-    minuteOnlyFirstSeen.delete(meeting.meetingId);
-    inFlight.add(meeting.meetingId);
+    if (!recordKey || isProcessed(meeting, { hasNote })) return { skipped: true };
+    cancelMinuteFallback(meeting);
+    clearFirstSeen(meeting);
+    const lockKeys = getIdentityKeys(meeting);
+    for (const k of lockKeys) inFlight.add(k);
     try {
-      const prev = state.processed[meeting.meetingId];
+      const existing = findProcessedEntry(meeting);
+      const storageKey = existing?.key || recordKey;
+      const prev = existing?.entry || null;
       const { title, description } = buildMeetingSummaryTask(meeting);
       const created = await multica.createTask(title, description, { allowDuplicate: true });
-      state.processed[meeting.meetingId] = {
+      state.processed[storageKey] = {
         triggeredAt: new Date(now()).toISOString(),
         source: meeting.trigger,
+        ...(nonEmpty(meeting.meetingId) ? {} : { kind: 'recording' }),
         topic: meeting.topic || prev?.topic || null,
         noteId: meeting.noteId || null,
         minuteToken: meeting.minuteToken || prev?.minuteToken || null,
@@ -343,13 +487,13 @@ export function createFeishuMeetingWatcher(options) {
       };
       stateExisted = true;
       saveState(settings.stateFile, state, now());
-      logger.log(`[feishu-meeting] Triggered summary for ${meeting.meetingId} (${meeting.trigger}) -> ${created.identifier || created.id}`);
+      logger.log(`[feishu-meeting] Triggered summary for ${storageKey} (${meeting.trigger}) -> ${created.identifier || created.id}`);
       return { ok: true, task: created };
     } catch (err) {
-      logger.error(`[feishu-meeting] Failed to dispatch ${meeting.meetingId}:`, err?.code || err?.message || 'DISPATCH_FAILED');
+      logger.error(`[feishu-meeting] Failed to dispatch ${recordKey}:`, err?.code || err?.message || 'DISPATCH_FAILED');
       return { ok: false, error: err?.code || err?.message || 'DISPATCH_FAILED' };
     } finally {
-      inFlight.delete(meeting.meetingId);
+      for (const k of lockKeys) inFlight.delete(k);
     }
   }
 
@@ -405,6 +549,72 @@ export function createFeishuMeetingWatcher(options) {
     return meetings;
   }
 
+  // 补扫本人名下妙记（覆盖手机飞书现场录音、本地上传等非 VC 会议来源）。
+  async function searchOwnedMinutes(startDate, endDate) {
+    const minutes = [];
+    const seen = new Set();
+    let pageToken = null;
+    for (let page = 0; page < MAX_SEARCH_PAGES; page++) {
+      const args = ['minutes', '+search', '--owner-ids', 'me', '--start', startDate, '--end', endDate, '--format', 'json', '--page-size', '30', '--as', 'user'];
+      if (pageToken) args.push('--page-token', pageToken);
+      const res = await execLark(args);
+      if (res.code !== 0) {
+        throw Object.assign(new Error('LARK_MINUTES_SEARCH_FAILED'), { code: 'LARK_MINUTES_SEARCH_FAILED', stderr: res.stderr });
+      }
+      const parsed = parseCliJson(res.stdout || '');
+      if (!parsed || parsed.ok !== true || !parsed.data) {
+        throw Object.assign(new Error('LARK_MINUTES_SEARCH_BAD_OUTPUT'), { code: 'LARK_MINUTES_SEARCH_BAD_OUTPUT' });
+      }
+      const items = Array.isArray(parsed.data.items) ? parsed.data.items : [];
+      for (const item of items) {
+        const token = nonEmpty(item?.token);
+        if (token && !seen.has(token)) {
+          seen.add(token);
+          minutes.push({
+            minuteToken: token,
+            minuteUrl: nonEmpty(item?.meta_data?.app_link),
+            startTime: parseMinuteStartTime(item),
+          });
+        }
+      }
+      if (parsed.data.has_more === true && nonEmpty(parsed.data.page_token)) {
+        pageToken = parsed.data.page_token.trim();
+      } else {
+        break;
+      }
+    }
+    return minutes;
+  }
+
+  async function fetchMinuteDetails(minuteTokens) {
+    const readyRows = [];
+    for (let i = 0; i < minuteTokens.length; i += DETAIL_BATCH_SIZE) {
+      const batch = minuteTokens.slice(i, i + DETAIL_BATCH_SIZE);
+      const res = await execLark([
+        'minutes', '+detail', '--minute-tokens', batch.join(','), '--as', 'user', '--format', 'json',
+      ]);
+      const parsed = parseCliJson(res.stdout || '');
+      // 批次内全部妙记仍处于 processing（如 0 秒空录音）时，lark-cli 会以 code=1、ok=false 退出但仍返回 data.minutes。
+      const rows = Array.isArray(parsed?.data?.minutes) ? parsed.data.minutes : null;
+      if (!rows) {
+        if (res.code !== 0) {
+          throw Object.assign(new Error('LARK_MINUTES_DETAIL_FAILED'), { code: 'LARK_MINUTES_DETAIL_FAILED', stderr: res.stderr });
+        }
+        throw Object.assign(new Error('LARK_MINUTES_DETAIL_BAD_OUTPUT'), { code: 'LARK_MINUTES_DETAIL_BAD_OUTPUT' });
+      }
+      for (const row of rows) {
+        const token = nonEmpty(row?.minute_token);
+        if (!token || nonEmpty(row?.error) || row?.status === 'processing') continue;
+        readyRows.push({
+          minuteToken: token,
+          topic: nonEmpty(row?.title),
+          noteId: nonEmpty(row?.note_id),
+        });
+      }
+    }
+    return readyRows;
+  }
+
   async function pollOnce({ seedIfFresh = true } = {}) {
     if (stopped || polling) return { skipped: true };
     polling = true;
@@ -415,22 +625,65 @@ export function createFeishuMeetingWatcher(options) {
       const ids = await searchMeetings(startDate, endDate);
       const pendingIds = ids.filter((id) => shouldInspectInPoll(id));
       const isInitialSeed = seedIfFresh && !stateExisted;
-      if (pendingIds.length === 0) {
-        if (isInitialSeed) {
-          state.seededAt = new Date(nowMs).toISOString();
-          stateExisted = true;
-          saveState(settings.stateFile, state, nowMs);
-          logger.log('[feishu-meeting] Initial seed complete: 0 existing meetings.');
-        }
-        return { ok: true, seeded: isInitialSeed ? 0 : undefined, triggered: 0 };
-      }
 
-      const details = await fetchMeetingDetails(pendingIds);
+      const details = pendingIds.length > 0 ? await fetchMeetingDetails(pendingIds) : [];
+      const vcMinuteTokens = new Set();
+      const vcNoteIds = new Set();
+      for (const m of details) {
+        const mt = nonEmpty(m?.minute_token);
+        const nid = nonEmpty(m?.note_id);
+        if (mt) vcMinuteTokens.add(mt);
+        if (nid) vcNoteIds.add(nid);
+      }
       const readyMeetings = details.filter((m) => nonEmpty(m?.meeting_id) && (nonEmpty(m?.note_id) || nonEmpty(m?.minute_token)));
+
+      // 独立补扫本人名下的非会议录音/独立妙记；妙记查询失败只记日志，不阻塞 VC 会议主链路。
+      const readyStandaloneMinutes = [];
+      let stateBackfilled = false;
+      try {
+        const ownedMinutes = await searchOwnedMinutes(startDate, endDate);
+        const metaByToken = new Map(ownedMinutes.map((item) => [item.minuteToken, item]));
+        const pendingTokens = ownedMinutes
+          .map((item) => item.minuteToken)
+          .filter((token) => !vcMinuteTokens.has(token) && shouldInspectMinuteInPoll(token));
+        if (pendingTokens.length > 0) {
+          const minuteDetails = await fetchMinuteDetails(pendingTokens);
+          for (const row of minuteDetails) {
+            if (vcMinuteTokens.has(row.minuteToken)) continue;
+            if (row.noteId && vcNoteIds.has(row.noteId)) continue;
+            const existing = findProcessedEntry({ noteId: row.noteId, minuteToken: row.minuteToken });
+            if (existing && (existing.entry.seeded === true || nonEmpty(existing.entry.noteId))) {
+              if (!nonEmpty(existing.entry.minuteToken)) {
+                existing.entry.minuteToken = row.minuteToken;
+                cancelMinuteFallback({ noteId: row.noteId, minuteToken: row.minuteToken });
+                stateBackfilled = true;
+              }
+              continue;
+            }
+            const meta = metaByToken.get(row.minuteToken);
+            readyStandaloneMinutes.push({
+              meetingId: null,
+              topic: row.topic,
+              startTime: meta?.startTime || null,
+              endTime: null,
+              noteId: row.noteId,
+              noteToken: null,
+              verbatimToken: null,
+              minuteToken: row.minuteToken,
+              minuteUrl: meta?.minuteUrl || null,
+              eventId: null,
+              trigger: 'poll:minutes+search',
+            });
+          }
+        }
+      } catch (err) {
+        logger.error('[feishu-meeting] Minutes poll error:', err?.code || err?.message || 'MINUTES_POLL_FAILED');
+      }
 
       if (isInitialSeed) {
         const seededAt = new Date(nowMs).toISOString();
         state.seededAt = seededAt;
+        let seededCount = 0;
         for (const m of readyMeetings) {
           state.processed[m.meeting_id.trim()] = {
             seeded: true,
@@ -439,11 +692,25 @@ export function createFeishuMeetingWatcher(options) {
             noteId: nonEmpty(m.note_id),
             minuteToken: nonEmpty(m.minute_token),
           };
+          seededCount++;
+        }
+        for (const rec of readyStandaloneMinutes) {
+          const key = getRecordKey(rec);
+          if (!key || state.processed[key]) continue;
+          state.processed[key] = {
+            seeded: true,
+            seededAt,
+            kind: 'recording',
+            topic: rec.topic,
+            noteId: rec.noteId,
+            minuteToken: rec.minuteToken,
+          };
+          seededCount++;
         }
         stateExisted = true;
         saveState(settings.stateFile, state, nowMs);
-        logger.log(`[feishu-meeting] Initial seed complete: skipped ${readyMeetings.length} existing meeting(s) with artifacts.`);
-        return { ok: true, seeded: readyMeetings.length, triggered: 0 };
+        logger.log(`[feishu-meeting] Initial seed complete: skipped ${seededCount} existing meeting/recording(s) with artifacts.`);
+        return { ok: true, seeded: seededCount, triggered: 0 };
       }
 
       let triggered = 0;
@@ -465,10 +732,24 @@ export function createFeishuMeetingWatcher(options) {
           noteToken: null,
           verbatimToken: null,
           minuteToken,
+          minuteUrl: null,
           eventId: null,
           trigger: 'poll:vc+search',
         });
         if (res.ok) triggered++;
+      }
+
+      for (const rec of readyStandaloneMinutes) {
+        if (!rec.noteId) {
+          if (isProcessed(rec, { hasNote: false })) continue;
+          if (!isMinuteFallbackReady(rec, nowMs)) continue;
+        }
+        const res = await dispatchMeeting(rec);
+        if (res.ok) triggered++;
+      }
+
+      if (stateBackfilled && triggered === 0) {
+        saveState(settings.stateFile, state, nowMs);
       }
       return { ok: true, triggered };
     } catch (err) {
@@ -477,6 +758,35 @@ export function createFeishuMeetingWatcher(options) {
     } finally {
       polling = false;
     }
+  }
+
+  async function dispatchMinuteEventFallback(parsed) {
+    if (stopped || isProcessed(parsed, { hasNote: false })) return;
+    let record = parsed;
+    // 非会议独立妙记事件本身不含 note_id；兜底触发前查一次 minutes +detail，
+    // 既可在已补出 note_id 时直接升级，也能与先到达的 vc.note.generated_v1 跨源去重。
+    if (!record.meetingId && record.minuteToken) {
+      try {
+        const rows = await fetchMinuteDetails([record.minuteToken]);
+        const detail = rows.find((r) => r.minuteToken === record.minuteToken);
+        if (detail) {
+          record = {
+            ...record,
+            noteId: detail.noteId || record.noteId,
+            topic: detail.topic || record.topic,
+          };
+          const existing = findProcessedEntry(record);
+          if (existing && (existing.entry.seeded === true || nonEmpty(existing.entry.noteId))) {
+            if (!nonEmpty(existing.entry.minuteToken)) {
+              existing.entry.minuteToken = record.minuteToken;
+              saveState(settings.stateFile, state, now());
+            }
+            return;
+          }
+        }
+      } catch {}
+    }
+    await dispatchMeeting(record);
   }
 
   function startEventConsumer(eventKey, backoffMs = MIN_BACKOFF_MS) {
@@ -500,19 +810,19 @@ export function createFeishuMeetingWatcher(options) {
         if (parsed) {
           if (nonEmpty(parsed.noteId)) {
             dispatchMeeting(parsed).catch(() => {});
-          } else if (!isProcessed(parsed.meetingId, { hasNote: false })) {
+          } else if (!isProcessed(parsed, { hasNote: false })) {
             // 仅收到录制妙记事件：先等宽限期让智能纪要（vc.note.generated_v1）优先触发，到期仍无 note 才兜底。
+            const timerKey = getRecordKey(parsed);
             const graceMs = getMinuteGraceMs();
             if (graceMs <= 0) {
-              dispatchMeeting(parsed).catch(() => {});
-            } else if (!minuteFallbackTimers.has(parsed.meetingId)) {
+              dispatchMinuteEventFallback(parsed).catch(() => {});
+            } else if (timerKey && !minuteFallbackTimers.has(timerKey)) {
               const timer = setTimeout(() => {
-                minuteFallbackTimers.delete(parsed.meetingId);
-                if (stopped || isProcessed(parsed.meetingId, { hasNote: false })) return;
-                dispatchMeeting(parsed).catch(() => {});
+                minuteFallbackTimers.delete(timerKey);
+                dispatchMinuteEventFallback(parsed).catch(() => {});
               }, graceMs);
               timer.unref?.();
-              minuteFallbackTimers.set(parsed.meetingId, timer);
+              minuteFallbackTimers.set(timerKey, timer);
             }
           }
         }
