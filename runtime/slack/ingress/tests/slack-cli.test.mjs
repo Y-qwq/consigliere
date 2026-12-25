@@ -1867,7 +1867,7 @@ test('buildRichTextBlock, buildTableBlock, and buildContextBlock validate schema
   ]);
 
   // 1d) oneLineMarkdown 按可见长度截断，不把 [label](url) 拦腰截断成坏链接。
-  const longUrl = 'https://example.com/archives/C0FAKE12345/p1798160361056389?thread_ts=1792538018.731619&cid=C0FAKE12345';
+  const longUrl = 'https://example.com/archives/CFAKECHAN1/p1798160361056389?thread_ts=1792538018.731619&cid=CFAKECHAN1';
   const shortVisibleWithLongUrl = `在 [原 Slack 讨论](${longUrl}) 提出把草稿保存作为候选`;
   assert.equal(oneLineMarkdown(shortVisibleWithLongUrl, 120), shortVisibleWithLongUrl);
   const truncatedWithLink = oneLineMarkdown(`开头说明 [PR #8003](${longUrl}) ${'细节'.repeat(40)}`, 30);
