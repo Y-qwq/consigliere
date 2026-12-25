@@ -5,8 +5,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 let syntaxFailures = 0;
-const tests = ['tests/multica.test.mjs', 'tests/items.test.mjs', 'tests/ledger.test.mjs', 'tests/slack-cli.test.mjs', 'tests/guard.test.mjs', 'tests/feishu-meeting.test.mjs'];
-const files = ['payload/bridge.mjs', 'payload/multica.mjs', 'payload/owner-channel.mjs', 'payload/items.mjs', 'payload/item-cli.mjs', 'payload/slack-cli.mjs', 'payload/guard.mjs', 'payload/guard-cli.mjs', 'payload/feishu-meeting.mjs', ...tests, 'tests/run.mjs'];
+const tests = ['tests/multica.test.mjs', 'tests/items.test.mjs', 'tests/ledger.test.mjs', 'tests/slack-cli.test.mjs', 'tests/guard.test.mjs', 'tests/feishu-meeting.test.mjs', 'tests/home-tab.test.mjs'];
+const files = ['payload/bridge.mjs', 'payload/multica.mjs', 'payload/owner-channel.mjs', 'payload/items.mjs', 'payload/item-cli.mjs', 'payload/slack-cli.mjs', 'payload/guard.mjs', 'payload/guard-cli.mjs', 'payload/feishu-meeting.mjs', 'payload/home-tab.mjs', ...tests, 'tests/run.mjs'];
 for (const file of files) {
   const result = spawnSync(process.execPath, ['--check', path.join(root, file)], { encoding: 'utf8' });
   if (result.status !== 0) syntaxFailures++;

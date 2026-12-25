@@ -14,6 +14,7 @@
 | `item-cli.mjs` | 事项读写 CLI：供 Siri 设定结局、追问、批准、结单、核销与生成简报，自动联动 `:eyes:` 与主楼状态卡 |
 | `slack-cli.mjs` | 出口安全闸门 CLI：按事项编号读/回/加表情、频道/私聊身份路由、AI 双签名、密钥拦截、图片魔数校验、`tell-owner` |
 | `owner-channel.mjs` | 主人控制面（Slack Bot DM）渲染与发送：主楼可变状态卡、交互按钮块、只增不改 thread、脱敏与分段 |
+| `home-tab.mjs` | Slack App Home 工作台与活 Thread 追踪（轨道 2）：按 `user_id` 存 `thread_watches`、合并展示助理账本与团队 Bot / `:pushpin:` 追踪、快捷回复/交办/设置弹窗、Brain 活跃现场与按需 AI 整理 |
 | `guard.mjs` / `guard-cli.mjs` | 规则自修改守卫：GitOps 准入、受保护段落审批流、每小时防漂移检测与自动恢复 |
 | `items.sqlite` | 运行时账本文件（首次运行自动创建，权限 `600`，不入库） |
 
@@ -72,6 +73,21 @@
 
 - `routines`：`[{ name, autopilotId, days: [0-6], dueBy: "HH:MM" }]`，bridge 按 `workHours.timezone` 每日检查例行任务是否已运行并完成，未完成则经 Bot DM 告警。
 - `guard.targets`：`[{ name, kind: "skill"|"agent"|"autopilot", id, path }]`，`path` 相对本仓库根目录；状态存在同目录 `guard.json`。
+
+### `home` 段（可选：Slack App Home 工作台与活 Thread 追踪）
+
+默认关闭（`enabled: false`）；需在 Slack App 后台开启 Home Tab，订阅 `app_home_opened`、`reaction_added`、`reaction_removed`，并授予 User Token `search:read.public` / `search:read.private`（用于 `assistant.search.context` 兜底补扫）。
+
+| 键 | 默认值 | 含义 |
+|---|---|---|
+| `enabled` | `false` | 启用后把轨道 1（助理账本未结项）与轨道 2（`thread_watches` 活 Thread）合并渲染到主人专属的 App Home；非主人打开仅显示隐私占位卡 |
+| `pinReaction` | `"pushpin"` | 手动钉住整个 thread 的 emoji（禁止设为 `"eyes"` 防与助理委托冲突）；取消该表情自动归档 |
+| `watchBots` | `[]` | 静默入 Home 待办的外部 Bot ID 列表（`U…`/`B…`）；不唤醒 Multica、不发 Bot DM 卡片 |
+| `fyiPatterns` | `[]` | 额外纯通知正则（如 `\\bFYI\\b`），命中后归入底部近 24h FYI 抽查区并支持一键捞回 |
+| `fallbackPollMinutes` | `15` | 用 `SLACK_USER_TOKEN` 补扫活跃追踪 thread 最新楼层与遗漏 `watchBots` 提及的周期（分钟） |
+| `snoozeMinutes` | `120` | Home 页「稍后再看」的默认延后时长（分钟），到期自动恢复到待处理 |
+| `brainDir` | 不启用 | 可选本地 Brain 根目录（绝对路径），启用后可在 Home「Brain 现场」视图用原生表格浏览所有 `status: active` 现场 |
+| `aiTriageNote` | `""` | 可选 AI 整理长期偏好，点击顶栏「AI 整理」时生效（默认调用本机只读 `codex exec`，无需新 API Key） |
 
 ## 入口识别与入账
 

@@ -34,6 +34,18 @@
       "timezone": "Asia/Singapore"
     }
   },
+  "home": {
+    "enabled": false,
+    "pinReaction": "pushpin",
+    "watchBots": [],
+    "fyiPatterns": [
+      "\\bFYI\\b"
+    ],
+    "brainDir": "",
+    "aiTriageNote": "",
+    "fallbackPollMinutes": 15,
+    "snoozeMinutes": 120
+  },
   "multica": {
     "cli": "/path/to/multica",
     "profile": "REPLACE_WITH_MULTICA_PROFILE",

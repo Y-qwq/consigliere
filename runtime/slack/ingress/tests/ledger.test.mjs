@@ -14,7 +14,7 @@ const rawBridge = fs.readFileSync(path.join(payloadDir, 'bridge.mjs'), 'utf8');
 const sourceIds = [...new Set(rawBridge.match(/\b[CDSU][A-Z0-9]{8,}\b/g) || [])].sort();
 const testBridge = rawBridge.replace(/\b[CDSU][A-Z0-9]{8,}\b/g, (id) => id[0] + 'FAKE' + String(sourceIds.indexOf(id)).padStart(6, '0'));
 fs.writeFileSync(path.join(sourceDir, 'bridge.mjs'), testBridge);
-for (const name of ['multica.mjs', 'items.mjs', 'owner-channel.mjs', 'guard.mjs', 'feishu-meeting.mjs']) fs.copyFileSync(path.join(payloadDir, name), path.join(sourceDir, name));
+for (const name of ['multica.mjs', 'items.mjs', 'owner-channel.mjs', 'guard.mjs', 'feishu-meeting.mjs', 'home-tab.mjs']) fs.copyFileSync(path.join(payloadDir, name), path.join(sourceDir, name));
 const { createBridge } = await import(pathToFileURL(path.join(sourceDir, 'bridge.mjs')));
 const { openItems } = await import(pathToFileURL(path.join(sourceDir, 'items.mjs')));
 

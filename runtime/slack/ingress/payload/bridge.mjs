@@ -6,6 +6,10 @@ import { openItems, readLedgerConfig, readOwnerConfig, addWorkMinutes, briefDueD
 import { createOwnerChannel, findSecret, OWNER_CHANNEL } from './owner-channel.mjs';
 import { createGuard } from './guard.mjs';
 import { readFeishuMeetingConfig, createFeishuMeetingWatcher } from './feishu-meeting.mjs';
+import {
+  readHomeConfig, openThreadWatches, createHomeController, applyHomeSettings, validateHomeSettingsInput,
+  extractThreadLinks, extractTicketHint, isFyiMessage,
+} from './home-tab.mjs';
 
 const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 // Runtime state is created only by the entrypoint or an explicitly injected test.
@@ -118,6 +122,17 @@ function ledgerStore() {
     ledgerError('LEDGER_OPEN_FAILED');
   }
   return itemsStore;
+}
+
+let watchStoreInstance = null;
+function watchStore() {
+  if (watchStoreInstance) return watchStoreInstance;
+  try {
+    watchStoreInstance = openThreadWatches(ITEMS_FILE, { now });
+  } catch {
+    console.error('[bridge] Home watch store error:', 'WATCH_STORE_OPEN_FAILED');
+  }
+  return watchStoreInstance;
 }
 
 // 助理发的消息：频道里和 bot 私聊里由助理 bot 发，按发送者认；私聊里以 Owner 的账号发并带助理标识。
@@ -320,6 +335,141 @@ const owner = createOwnerChannel({
   getStore: () => itemsStore, isEnabled: () => readLedgerConfig(CONFIG_FILE).ownerChannel === OWNER_CHANNEL,
   isSessionsEnabled: () => readLedgerConfig(CONFIG_FILE).agentSessions,
 });
+
+// App Home 控制器（轨道 2 活 Thread 追踪 + 轨道 1 账本统一展示）。
+const homeCtrl = createHomeController({
+  fetch, botToken: SLACK_BOT_TOKEN, userToken: SLACK_USER_TOKEN,
+  ownerId: OWNER_USER_ID, ownerName: OWNER.name, assistantName: OWNER.assistantName,
+  baseDir,
+  getRawConfig: readConfig,
+  getItemsStore: () => ledgerStore(),
+  getWatchStore: () => watchStore(),
+  getHomeConfig: () => readHomeConfig(CONFIG_FILE),
+  getLedgerConfig: () => readLedgerConfig(CONFIG_FILE),
+  isPausedChannel,
+  selfDmChannels: SELF_DM_CHANNELS,
+  now,
+  logger: console,
+});
+
+async function refreshHomeNow() {
+  if (!homeCtrl.enabled()) return;
+  await homeCtrl.publishForUser(OWNER_USER_ID).catch(() => null);
+}
+
+// 轨道 2 活 Thread 追踪事件处理：独立于助理审批流，不唤醒 Multica、不发 DM 噪音。
+async function processHomeEvent(ev, receipt) {
+  if (!homeCtrl.enabled() || !ev) return;
+  const homeCfg = readHomeConfig(CONFIG_FILE);
+  const ledgerCfg = readLedgerConfig(CONFIG_FILE);
+  const wStore = watchStore();
+  if (!wStore) return;
+  const botChannel = ledgerStore()?.getMeta('owner_bot_channel') ?? null;
+
+  if (ev.type === 'reaction_added' && ev.user === OWNER_USER_ID) {
+    const item = ev.item || {};
+    if (item.type !== 'message' || !item.channel || !item.ts) return;
+    if (SELF_DM_CHANNELS.has(item.channel) || item.channel === botChannel || isPausedChannel(item.channel)) return;
+    if (ev.reaction === homeCfg.pinReaction) {
+      let msgs = await threadMessages(item.channel, item.ts);
+      let threadTs = item.ts;
+      // 若 pin 在 thread 子回复上，Slack conversations.replies 仅返回该条；需再以根 thread_ts 拉齐最新楼层。
+      if (msgs && msgs.length && msgs[0].thread_ts && msgs[0].thread_ts !== item.ts) {
+        threadTs = msgs[0].thread_ts;
+        const fullMsgs = await threadMessages(item.channel, threadTs);
+        if (fullMsgs && fullMsgs.length) msgs = fullMsgs;
+      }
+      let latest = { ts: item.ts, user: ev.item_user || null, bot_id: null, text: '', blocks: null };
+      let allLinks = [];
+      let title = null;
+      if (msgs && msgs.length) {
+        threadTs = msgs[0].thread_ts || msgs[0].ts || threadTs;
+        latest = msgs[msgs.length - 1];
+        for (const m of msgs.slice(-20)) {
+          allLinks = allLinks.concat(extractThreadLinks(m.text, m.blocks));
+          if (!title) title = extractTicketHint(m.text);
+        }
+      } else {
+        threadTs = await threadRootOf(item.channel, item.ts);
+      }
+      wStore.pinThread(OWNER_USER_ID, {
+        channel: item.channel,
+        threadTs,
+        pinMessageTs: item.ts,
+        latestTs: latest.ts || item.ts,
+        latestUser: latest.user || latest.bot_id || null,
+        latestIsBot: Boolean(latest.bot_id || latest.subtype === 'bot_message'),
+        latestText: latest.text || '',
+        links: allLinks,
+        title,
+      });
+      trace('home_watch', receipt, { action: 'pin', thread_ts: threadTs });
+      homeCtrl.scheduleRefresh(500);
+      return;
+    }
+    if (ev.reaction === 'white_check_mark') {
+      const threadTs = await threadRootOf(item.channel, item.ts);
+      const changed = wStore.resolveByCheckReaction(OWNER_USER_ID, item.channel, threadTs);
+      if (changed) {
+        trace('home_watch', receipt, { action: 'check_resolved', watch_id: changed.id });
+        homeCtrl.scheduleRefresh(500);
+      }
+    }
+    return;
+  }
+
+  if (ev.type === 'reaction_removed' && ev.user === OWNER_USER_ID && ev.reaction === homeCfg.pinReaction) {
+    const item = ev.item || {};
+    if (item.type !== 'message' || !item.channel || !item.ts) return;
+    const byPin = wStore.findByPinMessage(OWNER_USER_ID, item.channel, item.ts);
+    const threadTs = byPin ? byPin.thread_ts : await threadRootOf(item.channel, item.ts);
+    const changed = wStore.unpinThread(OWNER_USER_ID, item.channel, threadTs);
+    if (changed) {
+      trace('home_watch', receipt, { action: 'unpin', watch_id: changed.id });
+      homeCtrl.scheduleRefresh(500);
+    }
+    return;
+  }
+
+  if (ev.type !== 'message' || !ev.channel || !ev.ts) return;
+  if (SELF_DM_CHANNELS.has(ev.channel) || ev.channel === botChannel || isPausedChannel(ev.channel)) return;
+  if (ev.subtype && !['file_share', 'thread_broadcast', 'bot_message'].includes(ev.subtype)) return;
+  if (isAssistantMessage(ev)) return;
+
+  const threadTs = ev.thread_ts || ev.ts;
+  const text = ev.text || '';
+  const blocksStr = ev.blocks ? JSON.stringify(ev.blocks) : '';
+  const senderId = ev.user || ev.bot_id || null;
+  const isBotMsg = Boolean(ev.bot_id || ev.subtype === 'bot_message' || (senderId && homeCfg.watchBots.includes(senderId)));
+  const links = extractThreadLinks(text, ev.blocks);
+  const title = extractTicketHint(text);
+  const mentionsOwner = text.includes(`<@${OWNER_USER_ID}>`) || blocksStr.includes(`<@${OWNER_USER_ID}>`);
+  const groupMention = ledgerCfg.mentionGroups.some((id) => text.includes(`<!subteam^${id}`) || blocksStr.includes(`"usergroup_id":"${id}"`));
+  const fromWatchBot = Boolean(homeCfg.watchBots.length && [ev.user, ev.bot_id].some((id) => id && homeCfg.watchBots.includes(id)));
+
+  if (fromWatchBot && (mentionsOwner || groupMention)) {
+    const fyi = isFyiMessage(text, { fyiPatterns: homeCfg.fyiPatterns, autoResolve: ledgerCfg.autoResolve });
+    const row = wStore.recordBotMention(OWNER_USER_ID, {
+      channel: ev.channel, threadTs, messageTs: ev.ts, senderId, text, links, title, isFyi: fyi,
+    });
+    trace('home_watch', receipt, { action: fyi ? 'bot_fyi' : 'bot_mention', watch_id: row.id });
+    homeCtrl.scheduleRefresh();
+    return;
+  }
+
+  // 已追踪的 thread 里有新动态（主人回复自动消单/切等对方，对方或 Bot 新回复自动刷新最新楼层并浮回等你处理）。
+  const existing = wStore.getByThread(OWNER_USER_ID, ev.channel, threadTs);
+  if (existing && existing.status !== 'archived') {
+    const autoRes = isFyiMessage(text, { autoResolve: ledgerCfg.autoResolve });
+    const updated = wStore.recordThreadActivity(OWNER_USER_ID, {
+      channel: ev.channel, threadTs, messageTs: ev.ts, senderId, isBot: isBotMsg, text, links, title, isAutoResolved: autoRes,
+    });
+    if (updated) {
+      trace('home_watch', receipt, { action: 'thread_activity', watch_id: updated.id, status: updated.status });
+      homeCtrl.scheduleRefresh();
+    }
+  }
+}
 
 // 故障告警：不经过主脑，由 bridge 直接经 bot 私聊告诉 Owner。同一种故障一小时最多说一次。
 const ALERT_INTERVAL_MS = 60 * 60000;
@@ -601,6 +751,82 @@ async function handleInteractive(payload) {
   }
   const store = ledgerStore();
 
+  if (payload.type === 'view_submission' && payload.view?.callback_id === 'home_quick_reply_modal') {
+    let meta = {};
+    try { meta = JSON.parse(payload.view.private_metadata || '{}'); } catch {}
+    const replyText = String(payload.view?.state?.values?.reply_block?.reply_input?.value || '').trim();
+    const opts = payload.view?.state?.values?.options_block?.options_input?.selected_options || [];
+    const autoClose = opts.some((o) => o?.value === 'auto_close');
+    if (!replyText || !meta.channel || findSecret(replyText)) return;
+    const sent = await homeCtrl.sendQuickReply({ channel: meta.channel, threadTs: meta.threadTs, text: replyText });
+    if (!sent.ok) {
+      await owner.tell(`快捷回复发送失败（${sent.error}），原文未发往频道。`).catch(() => null);
+      trace('interactive', receipt, { action: 'home_quick_reply_submit', result: sent.error });
+      return;
+    }
+    if (autoClose) {
+      if (meta.targetKind === 'watch') {
+        const wStore = watchStore();
+        wStore?.recordThreadActivity(OWNER_USER_ID, {
+          channel: meta.channel, threadTs: meta.threadTs, messageTs: sent.ts || String(now() / 1000),
+          senderId: OWNER_USER_ID, isBot: false, text: replyText,
+        });
+      } else if (meta.targetKind === 'item' && store) {
+        const current = store.get(meta.targetId);
+        if (current && ['awaiting_owner', 'awaiting_approval'].includes(current.status)) {
+          const resolved = store.resolveVerified(current.id, `${OWNER.name} 已在工作台快捷回复`);
+          await owner.removeEyes(resolved).catch(() => null);
+          await owner.refreshHead(resolved).catch(() => null);
+        }
+      }
+    }
+    await refreshHomeNow();
+    trace('interactive', receipt, { action: 'home_quick_reply_submit', target: meta.targetKind, id: meta.targetId, auto_close: autoClose });
+    return;
+  }
+
+  if (payload.type === 'view_submission' && payload.view?.callback_id === 'home_quick_dispatch_modal') {
+    const topic = String(payload.view?.state?.values?.topic_block?.topic_input?.value || '').trim();
+    const body = String(payload.view?.state?.values?.body_block?.body_input?.value || '').trim();
+    if (!body || findSecret(body) || findSecret(topic) || !store) return;
+    const msgText = topic ? `**${topic}**\n${body}` : body;
+    const posted = await owner.tell(`📌 **${OWNER.name} 工作台交办**：${msgText}`);
+    if (!posted.sent) {
+      trace('interactive', receipt, { action: 'home_quick_dispatch_submit', result: posted.reason || 'POST_FAILED' });
+      return;
+    }
+    const conversation = `${posted.channel}:${posted.ts}`;
+    const recorded = store.record({
+      entry: 'self', channel: posted.channel, messageTs: posted.ts, threadTs: posted.ts,
+      conversation, requester: OWNER_USER_ID,
+    });
+    if (recorded?.created && recorded?.item) {
+      const id = recorded.item.id;
+      store.enrich(id, { threadTs: posted.ts, conversation, requesterKind: 'owner' });
+      const wsId = multica()?.settings?.workspaceId || null;
+      const claimed = store.claimImmediate(id, newWakeId(), AGENT_NAME, { evenIfBusy: Boolean(store.conversationTask(conversation, wsId)) });
+      if (claimed) await deliver(store, conversation, [store.get(id)], 'owner_bot_message');
+    }
+    await refreshHomeNow();
+    trace('interactive', receipt, { action: 'home_quick_dispatch_submit', result: 'dispatched' });
+    return;
+  }
+
+  if (payload.type === 'view_submission' && payload.view?.callback_id === 'home_settings_modal') {
+    const vals = payload.view?.state?.values || {};
+    const saved = applyHomeSettings(CONFIG_FILE, {
+      watchBotsRaw: vals.watch_bots_block?.watch_bots_input?.value || '',
+      snoozeMinutesRaw: vals.snooze_block?.snooze_input?.value || '',
+      fyiPatternsRaw: vals.fyi_block?.fyi_input?.value || '',
+      aiTriageNoteRaw: vals.ai_note_block?.ai_note_input?.value || '',
+      pausedChannelsRaw: vals.paused_block?.paused_input?.value || '',
+      brainDirRaw: vals.brain_dir_block?.brain_dir_input?.value || '',
+    });
+    if (saved.ok) await refreshHomeNow();
+    trace('interactive', receipt, { action: 'home_settings_submit', result: saved.ok ? 'saved' : 'invalid' });
+    return;
+  }
+
   // 拒绝半自动确认的弹窗提交：可选原因留空也能直接拒绝。
   if (payload.type === 'view_submission' && payload.view?.callback_id === 'item_reject_modal') {
     let itemId = null;
@@ -619,6 +845,7 @@ async function handleInteractive(payload) {
     await owner.refreshHead(stopped).catch(() => null);
     // 只有 Owner 实际写了原因才留一条 thread 记录；留空直接结束只原地改主楼，不刷私聊。
     if (reason) await owner.postThreadNote(stopped, `❌ **${OWNER.name} 选择不执行此方案**\n\n**原因**：${reason}`, 'reject').catch(() => null);
+    await refreshHomeNow();
     trace('interactive', receipt, { action: 'item_reject_submit', item_id: stopped.id, has_reason: Boolean(reason) });
     return;
   }
@@ -643,6 +870,7 @@ async function handleInteractive(payload) {
       const approved = store.approve(current.id, `${OWNER.name} 附条件放行：${note}`);
       await owner.refreshHead(approved).catch(() => null);
       await owner.postThreadNote(approved, `✅ **${OWNER.name} 补充说明并确认执行**\n\n${note}`, 'approve').catch(() => null);
+      await refreshHomeNow();
       trace('interactive', receipt, { action: 'item_revise_submit', item_id: approved.id, result: 'approved' });
       await deliver(store, approved.conversation, [approved], 'owner_approved', note);
       return;
@@ -650,6 +878,7 @@ async function handleInteractive(payload) {
     const revising = store.revise(current.id, `${OWNER.name} 补充意见：${note}`);
     await owner.refreshHead(revising).catch(() => null);
     await owner.postThreadNote(revising, `✏️ **${OWNER.name} 补充意见（处理中）**\n\n${note}`, 'feedback').catch(() => null);
+    await refreshHomeNow();
     trace('interactive', receipt, { action: 'item_revise_submit', item_id: revising.id, result: 'feedback' });
     await deliver(store, revising.conversation, [revising], 'owner_feedback', note);
     return;
@@ -658,10 +887,130 @@ async function handleInteractive(payload) {
   if (payload.type !== 'block_actions') return;
   const action = Array.isArray(payload.actions) ? payload.actions[0] : null;
   if (!action?.action_id) return;
-  const actionId = action.action_id;
+  let actionId = action.action_id;
   // 纯外链 URL 按钮由 Slack 客户端直接打开浏览器，不走后端交互处理。
-  if (action.url && actionId.startsWith('link_')) return;
-  const value = String(action.value || '');
+  if (actionId.startsWith('link_')) return;
+  let value = String(action.selected_option?.value ?? action.value ?? '');
+
+  // 将「更多」下拉菜单的分发值（如 delegate:12 / snooze:5）规范化为对应的常规 actionId 与 value。
+  if (actionId === 'item_more' && value.includes(':')) {
+    const [sub, id] = value.split(':');
+    actionId = `item_${sub}`;
+    value = id;
+  } else if (actionId === 'watch_more' && value.includes(':')) {
+    const [sub, id] = value.split(':');
+    actionId = `watch_${sub}`;
+    value = id;
+  }
+
+  // App Home 页操作按钮：仅主人可用（已通过上方 not_owner 校验）。
+  if (actionId === 'home_refresh') {
+    await homeCtrl.syncFallback().catch(() => null);
+    await refreshHomeNow();
+    trace('interactive', receipt, { action: 'home_refresh', result: 'refreshed' });
+    return;
+  }
+  if (actionId === 'home_ai_triage') {
+    trace('interactive', receipt, { action: 'home_ai_triage', result: 'started' });
+    homeCtrl.runAiTriage().catch((err) => console.error('[bridge] Home AI triage error:', err?.message || 'TRIAGE_FAILED'));
+    return;
+  }
+  if (actionId === 'home_filter_select' || actionId.startsWith('home_filter_')) {
+    const mode = homeCtrl.setFilter(value);
+    await refreshHomeNow();
+    trace('interactive', receipt, { action: actionId, filter: mode });
+    return;
+  }
+  if (actionId === 'home_quick_dispatch') {
+    const opened = await homeCtrl.openQuickDispatchModal(payload.trigger_id);
+    trace('interactive', receipt, { action: actionId, result: opened.ok ? 'modal_opened' : opened.error });
+    return;
+  }
+  if (actionId === 'home_open_settings') {
+    const opened = await homeCtrl.openSettingsModal(payload.trigger_id);
+    trace('interactive', receipt, { action: actionId, result: opened.ok ? 'modal_opened' : opened.error });
+    return;
+  }
+  if (actionId.startsWith('watch_')) {
+    const wStore = watchStore();
+    if (!wStore) return;
+    const watch = wStore.get(value);
+    if (!watch || watch.user_id !== OWNER_USER_ID) {
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, watch_id: value, result: 'not_found' });
+      return;
+    }
+    const homeCfg = readHomeConfig(CONFIG_FILE);
+    if (actionId === 'watch_quick_reply') {
+      const opened = await homeCtrl.openQuickReplyModal(payload.trigger_id, {
+        targetKind: 'watch', targetId: watch.id, channel: watch.channel, threadTs: watch.thread_ts,
+        title: watch.title ? `回复 ${watch.title}` : '快捷回复',
+      });
+      trace('interactive', receipt, { action: actionId, watch_id: watch.id, result: opened.ok ? 'modal_opened' : opened.error });
+      return;
+    }
+    if (actionId === 'watch_resolve') {
+      const updated = wStore.resolve(watch.id);
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, watch_id: watch.id, status: updated?.status || null });
+      return;
+    }
+    if (actionId === 'watch_archive') {
+      wStore.archive(watch.id);
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, watch_id: watch.id, status: 'archived' });
+      return;
+    }
+    if (actionId === 'watch_ignore') {
+      wStore.ignoreAsFyi(watch.id);
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, watch_id: watch.id, status: 'fyi' });
+      return;
+    }
+    if (actionId === 'watch_promote') {
+      wStore.promoteToAction(watch.id);
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, watch_id: watch.id, status: 'needs_reply' });
+      return;
+    }
+    if (actionId === 'watch_snooze') {
+      wStore.snooze(watch.id, now() + homeCfg.snoozeMinutes * 60000);
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, watch_id: watch.id, status: 'snoozed' });
+      return;
+    }
+    if (actionId === 'watch_unsnooze') {
+      wStore.unsnooze(watch.id);
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, watch_id: watch.id, status: 'needs_reply' });
+      return;
+    }
+    if (actionId === 'watch_delegate') {
+      if (!store) return;
+      const isDm = watch.channel.startsWith('D');
+      const conversation = isDm && watch.thread_ts === watch.latest_ts ? watch.channel : `${watch.channel}:${watch.thread_ts}`;
+      const recorded = store.record({
+        entry: 'eyes',
+        channel: watch.channel,
+        messageTs: watch.latest_ts,
+        threadTs: watch.thread_ts,
+        conversation,
+        requester: watch.latest_user || null,
+      });
+      if (recorded?.created && recorded?.item) {
+        const id = recorded.item.id;
+        const kind = await requesterKind(watch.latest_user, watch.latest_is_bot ? watch.latest_user : null);
+        store.enrich(id, { threadTs: watch.thread_ts, conversation, requesterKind: kind, requesterTitle: requesterTitles.get(watch.latest_user) });
+        const wsId = multica()?.settings?.workspaceId || null;
+        const claimed = store.claimImmediate(id, newWakeId(), AGENT_NAME, { evenIfBusy: Boolean(store.conversationTask(conversation, wsId)) });
+        if (claimed) await deliver(store, conversation, [store.get(id)], isDm ? 'owner_eyes_dm' : 'owner_eyes');
+      }
+      if (!watch.pinned) wStore.archive(watch.id);
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, watch_id: watch.id, result: 'delegated' });
+      return;
+    }
+  }
 
   // 受保护规则修改申请的按钮：复用 guard().decide，和在 thread 里回复"批准"/"拒绝"一致。
   if (actionId === 'guard_approve' || actionId === 'guard_reject') {
@@ -703,6 +1052,7 @@ async function handleInteractive(payload) {
     const label = actionId === 'item_approve' ? '按方案执行' : `让 ${OWNER.assistantName || '助理'} 办`;
     const approved = store.approve(item.id, `${OWNER.name} 点击了「${label}」`);
     await owner.refreshHead(approved).catch(() => null);
+    await refreshHomeNow();
     trace('interactive', receipt, { action: actionId, item_id: approved.id, result: 'approved' });
     await deliver(store, approved.conversation, [approved], 'owner_approved');
     return;
@@ -716,7 +1066,22 @@ async function handleInteractive(payload) {
     }
     const handed = store.takeoverByOwner(item.id, `${OWNER.name} 转为亲自手动处理`);
     await owner.refreshHead(handed).catch(() => null);
+    await refreshHomeNow();
     trace('interactive', receipt, { action: actionId, item_id: handed.id, result: 'manual' });
+    return;
+  }
+
+  if (actionId === 'item_quick_reply') {
+    if (!['awaiting_owner', 'awaiting_approval'].includes(item.status)) {
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, item_id: item.id, result: 'stale' });
+      return;
+    }
+    const opened = await homeCtrl.openQuickReplyModal(payload.trigger_id, {
+      targetKind: 'item', targetId: item.id, channel: item.channel, threadTs: item.thread_ts,
+      title: item.topic ? `回复 ${item.topic}` : `回复 #${item.id}`,
+    });
+    trace('interactive', receipt, { action: actionId, item_id: item.id, result: opened.ok ? 'modal_opened' : opened.error });
     return;
   }
 
@@ -757,6 +1122,7 @@ async function handleInteractive(payload) {
     const resolved = store.resolveVerified(item.id, `${OWNER.name} 已处理完成`);
     await owner.removeEyes(resolved).catch(() => null);
     await owner.refreshHead(resolved).catch(() => null);
+    await refreshHomeNow();
     trace('interactive', receipt, { action: actionId, item_id: resolved.id, result: 'resolved' });
     return;
   }
@@ -770,6 +1136,7 @@ async function handleInteractive(payload) {
     const stopped = store.stop(item.id, `${OWNER.name} 标记不用处理`);
     await owner.removeEyes(stopped).catch(() => null);
     await owner.refreshHead(stopped).catch(() => null);
+    await refreshHomeNow();
     trace('interactive', receipt, { action: actionId, item_id: stopped.id, result: 'stopped' });
     return;
   }
@@ -782,6 +1149,7 @@ async function handleInteractive(payload) {
     }
     const muted = store.muteReminder(item.id);
     await owner.refreshHead(muted).catch(() => null);
+    await refreshHomeNow();
     trace('interactive', receipt, { action: actionId, item_id: muted.id, result: 'muted' });
   }
 }
@@ -789,8 +1157,13 @@ async function handleInteractive(payload) {
 async function processPending(state, payload, receipt) {
   const { pending, recorded, answer } = state;
   const ev = payload.event || {};
+  // 轨道 2 活 Thread 追踪独立处理，不阻断也不改变轨道 1 账本与助理路由。
+  await processHomeEvent(ev, receipt).catch((err) => console.error('[bridge] Home event error:', err?.message || 'HOME_EVENT_FAILED'));
   if (state.guardReply) return handleGuardReply(state.guardReply, receipt);
-  if (state.resolved?.length) await settleResolved(state.resolved, receipt);
+  if (state.resolved?.length) {
+    await settleResolved(state.resolved, receipt);
+    homeCtrl.scheduleRefresh();
+  }
   if (state.mutedByOwner?.length) {
     for (const item of state.mutedByOwner) await owner.refreshHead(item).catch(() => null);
   }
@@ -866,6 +1239,7 @@ async function processPending(state, payload, receipt) {
   if (!(await deliver(store, conversation, [store.get(id)], triggerReason))) {
     try { store.releaseWake([id]); } catch { ledgerError('LEDGER_WRITE_FAILED'); }
   }
+  homeCtrl.scheduleRefresh();
 }
 
 // 攒批：按固定间隔看一次，有攒着的事就按对话交给各自的任务，没有就什么都不做。
@@ -1071,11 +1445,43 @@ async function scanLedger() {
     // 这两项出错不算账本故障，各自记日志，不影响下一分钟的检查。
     await scanRoutines(store, config).catch(() => console.error('[bridge] Routine check error:', 'ROUTINE_SCAN_FAILED'));
     await scanGuard(store).catch(() => console.error('[bridge] Guard check error:', 'GUARD_SCAN_FAILED'));
+    await homeCtrl.scanTick().catch(() => console.error('[bridge] Home scan error:', 'HOME_SCAN_FAILED'));
   } catch {
     ledgerError('LEDGER_SCAN_FAILED');
   } finally {
     scanning = false;
   }
+}
+
+// 对工作台 Modal 提交做同步输入/密钥校验，出错时通过 Socket Mode ACK 直接把错误回显在弹窗对应输入框下。
+function validateHomeModalSubmission(payload) {
+  if (payload?.type !== 'view_submission' || payload?.user?.id !== OWNER_USER_ID) return null;
+  const cb = payload.view?.callback_id;
+  const vals = payload.view?.state?.values || {};
+  if (cb === 'home_quick_reply_modal') {
+    const replyText = String(vals.reply_block?.reply_input?.value || '').trim();
+    if (!replyText) return { reply_block: '回复内容不能为空' };
+    if (findSecret(replyText)) return { reply_block: '内容疑似包含密钥或凭据，已阻止发送' };
+  }
+  if (cb === 'home_quick_dispatch_modal') {
+    const topic = String(vals.topic_block?.topic_input?.value || '').trim();
+    const body = String(vals.body_block?.body_input?.value || '').trim();
+    if (!body) return { body_block: '交办内容不能为空' };
+    if (findSecret(topic)) return { topic_block: '主题疑似包含密钥或凭据，已阻止交办' };
+    if (findSecret(body)) return { body_block: '内容疑似包含密钥或凭据，已阻止交办' };
+  }
+  if (cb === 'home_settings_modal') {
+    const checked = validateHomeSettingsInput({
+      watchBotsRaw: vals.watch_bots_block?.watch_bots_input?.value || '',
+      snoozeMinutesRaw: vals.snooze_block?.snooze_input?.value || '',
+      fyiPatternsRaw: vals.fyi_block?.fyi_input?.value || '',
+      aiTriageNoteRaw: vals.ai_note_block?.ai_note_input?.value || '',
+      pausedChannelsRaw: vals.paused_block?.paused_input?.value || '',
+      brainDirRaw: vals.brain_dir_block?.brain_dir_input?.value || '',
+    });
+    return checked.ok ? null : checked.errors;
+  }
+  return null;
 }
 
 async function handleSocketMessage(raw, ws) {
@@ -1088,12 +1494,23 @@ async function handleSocketMessage(raw, ws) {
   }
 
   // 先入账，再向 Slack 确认；若 SQLite 持久化失败则不 ACK，保留 Slack 重投机会。
-  const ledgerState = data.type === 'events_api' && data.payload ? recordPending(data.payload.event || {}, data.payload) : null;
+  const isHomeOpened = data.type === 'events_api' && data.payload?.event?.type === 'app_home_opened';
+  const ledgerState = data.type === 'events_api' && data.payload && !isHomeOpened ? recordPending(data.payload.event || {}, data.payload) : null;
+  const modalErrors = data.type === 'interactive' && data.payload ? validateHomeModalSubmission(data.payload) : null;
 
   if (data.envelope_id && !ledgerState?.writeFailed) {
     try {
-      ws.send(JSON.stringify({ envelope_id: data.envelope_id }));
+      const ack = modalErrors
+        ? { envelope_id: data.envelope_id, payload: { response_action: 'errors', errors: modalErrors } }
+        : { envelope_id: data.envelope_id };
+      ws.send(JSON.stringify(ack));
     } catch {}
+  }
+
+  if (modalErrors) return;
+
+  if (isHomeOpened) {
+    return homeCtrl.handleAppHomeOpened(data.payload.event).catch((err) => console.error('[bridge] Home open error:', err?.message || 'HOME_OPEN_FAILED'));
   }
 
   if (data.type === 'hello') {
@@ -1241,7 +1658,9 @@ return {
   },
   stop: async () => {
     clearHeartbeat();
+    homeCtrl.stop();
     try { activeWs?.close(); } catch {}
+    try { watchStoreInstance?.closeDb(); watchStoreInstance = null; } catch {}
     if (feishuMeetingWatcher) {
       await feishuMeetingWatcher.stop();
       feishuMeetingWatcher = null;
