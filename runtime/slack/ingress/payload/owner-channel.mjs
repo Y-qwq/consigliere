@@ -41,6 +41,54 @@ const oneLine = (s, max = 140) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
 };
+// 单行 Markdown 摘要截断：按可见字符数截断，绝不在 [label](url) 的 URL 中间切断导致链接退化成普通文本。
+const MD_LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g;
+export function oneLineMarkdown(s, max = 120) {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  if (!t) return '';
+  if (t.replace(MD_LINK_RE, '$1').length <= max) return t;
+
+  let out = '';
+  let visible = 0;
+  let last = 0;
+  const budget = Math.max(1, max - 1);
+  let closedWithLinkEllipsis = false;
+
+  const appendPlain = (chunk) => {
+    if (!chunk) return false;
+    if (visible + chunk.length <= budget) {
+      out += chunk;
+      visible += chunk.length;
+      return false;
+    }
+    const take = Math.max(0, budget - visible);
+    out += chunk.slice(0, take).trimEnd();
+    visible = budget;
+    return true;
+  };
+
+  for (const m of t.matchAll(MD_LINK_RE)) {
+    if (appendPlain(t.slice(last, m.index))) break;
+    const [full, label, url] = m;
+    if (visible + label.length <= budget) {
+      out += full;
+      visible += label.length;
+    } else {
+      const take = Math.max(0, budget - visible);
+      if (take >= 2) {
+        out += `[${label.slice(0, take - 1).trimEnd()}…](${url})`;
+        closedWithLinkEllipsis = true;
+      }
+      visible = budget;
+      break;
+    }
+    last = m.index + full.length;
+  }
+  if (visible < budget && last < t.length) appendPlain(t.slice(last));
+  if ((out.match(/\*\*/g) || []).length % 2 === 1) out += '**';
+  if ((out.match(/`/g) || []).length % 2 === 1) out += '`';
+  return closedWithLinkEllipsis ? out : `${out}…`;
+}
 // 摘要、依据是助理写的；像有凭据就不发原文。
 const safeText = (s) => (findSecret(s) ? WITHHELD_TEXT : String(s ?? ''));
 // 顶层通知兜底纯文本，保持在 Slack chat.update 4,000 字节上限之下。
@@ -274,27 +322,59 @@ function pushStyledTextWithEmojis(elements, text, style = null) {
   }
 }
 
+function mergeStyle(base, extra) {
+  if (!base && !extra) return null;
+  return { ...(base || {}), ...(extra || {}) };
+}
+
+function unwrapLinkLabel(rawLabel, inheritedStyle = null) {
+  let text = String(rawLabel ?? '');
+  let style = inheritedStyle ? { ...inheritedStyle } : null;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    let m;
+    if ((m = text.match(/^\*\*([^*\n]+)\*\*$/))) {
+      text = m[1];
+      style = mergeStyle(style, { bold: true });
+      changed = true;
+    } else if ((m = text.match(/^~~([^~\n]+)~~$/))) {
+      text = m[1];
+      style = mergeStyle(style, { strike: true });
+      changed = true;
+    } else if ((m = text.match(/^`([^`\n]+)`$/))) {
+      text = m[1];
+      style = mergeStyle(style, { code: true });
+      changed = true;
+    }
+  }
+  return { text, style };
+}
+
 // 把常见行内 Markdown（[label](url)、`code`、**bold**、~~strike~~、:emoji:）转成 Slack rich_text_section elements。
-function parseInlineRichText(str) {
+// 支持粗体/删除线内嵌链接、代码、emoji（如 **结论（含 [PR #8003](url)）**），以及链接内嵌样式（如 [**PR #8003**](url)）。
+function parseInlineRichText(str, inheritedStyle = null) {
   const input = String(str ?? '');
   const elements = [];
   const tokenRe = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|`([^`\n]+)`|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~/g;
   let last = 0;
   for (const m of input.matchAll(tokenRe)) {
-    if (m.index > last) pushStyledTextWithEmojis(elements, input.slice(last, m.index));
+    if (m.index > last) pushStyledTextWithEmojis(elements, input.slice(last, m.index), inheritedStyle);
     if (m[1] !== undefined && m[2] !== undefined) {
-      elements.push({ type: 'link', url: m[2], text: m[1] });
+      const { text, style } = unwrapLinkLabel(m[1], inheritedStyle);
+      elements.push(style ? { type: 'link', url: m[2], text, style } : { type: 'link', url: m[2], text });
     } else if (m[3] !== undefined) {
-      elements.push({ type: 'text', text: m[3], style: { code: true } });
+      elements.push({ type: 'text', text: m[3], style: mergeStyle(inheritedStyle, { code: true }) });
     } else if (m[4] !== undefined) {
-      pushStyledTextWithEmojis(elements, m[4], { bold: true });
+      elements.push(...parseInlineRichText(m[4], mergeStyle(inheritedStyle, { bold: true })));
     } else if (m[5] !== undefined) {
-      pushStyledTextWithEmojis(elements, m[5], { strike: true });
+      elements.push(...parseInlineRichText(m[5], mergeStyle(inheritedStyle, { strike: true })));
     }
     last = m.index + m[0].length;
   }
-  if (last < input.length) pushStyledTextWithEmojis(elements, input.slice(last));
-  return elements.length ? elements : [{ type: 'text', text: input }];
+  if (last < input.length) pushStyledTextWithEmojis(elements, input.slice(last), inheritedStyle);
+  if (elements.length) return elements;
+  return [inheritedStyle ? { type: 'text', text: input, style: inheritedStyle } : { type: 'text', text: input }];
 }
 
 const INLINE_MARKDOWN_RE = /\[[^\]]+\]\(https?:\/\/[^\s)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|~~[^~\n]+~~|(?<![A-Za-z0-9:]):(?:[+-]1|[a-z0-9][a-z0-9_+-]{0,63}):(?![A-Za-z0-9:])/;
@@ -367,9 +447,7 @@ export function buildRichTextBlock(markdown, { blockId = null } = {}) {
     // 标题行（# .. ######）转为加粗段落
     const headingMatch = line.match(/^#{1,6}\s+(.*)$/);
     if (headingMatch) {
-      const headingEls = parseInlineRichText(headingMatch[1].trim()).map((el) => (
-        el.type === 'text' ? { ...el, style: { ...(el.style || {}), bold: true } } : el
-      ));
+      const headingEls = parseInlineRichText(headingMatch[1].trim(), { bold: true });
       elements.push({ type: 'rich_text_section', elements: headingEls });
       i++;
       continue;
@@ -837,7 +915,7 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
     const meta = [place, `#${item.id}`, spoke, muted, url ? `[原消息](${url})` : null].filter(Boolean).join(' · ');
     const lines = [`**${head}${topic ? `｜${safeText(topic)}` : ''}**`, meta];
     if (body) {
-      const snippet = oneLine(safeText(body), 120);
+      const snippet = oneLineMarkdown(safeText(body), 120);
       lines.push(label ? `**${label}**：${snippet}` : snippet);
     }
     return lines.join('\n');

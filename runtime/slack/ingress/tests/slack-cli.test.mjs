@@ -11,7 +11,7 @@ const payloadDir = path.join(here, '..', 'payload');
 const { runCli, findSecret } = await import(pathToFileURL(path.join(payloadDir, 'slack-cli.mjs')));
 const { openItems } = await import(pathToFileURL(path.join(payloadDir, 'items.mjs')));
 const { runItemCommand } = await import(pathToFileURL(path.join(payloadDir, 'item-cli.mjs')));
-const { buildPlanBlock, buildContainerBlocks, buildLinkButtonsBlock, buildTableBlock, buildContextBlock, buildRichTextBlock } = await import(pathToFileURL(path.join(payloadDir, 'owner-channel.mjs')));
+const { buildPlanBlock, buildContainerBlocks, buildLinkButtonsBlock, buildTableBlock, buildContextBlock, buildRichTextBlock, oneLineMarkdown } = await import(pathToFileURL(path.join(payloadDir, 'owner-channel.mjs')));
 
 const SIG_AUTOPILOT = "✦ Owner's Siri · AI Autopilot";
 const SIG_TRIGGERED = "✦ Owner's Siri · Triggered by Owner";
@@ -1834,6 +1834,47 @@ test('buildRichTextBlock, buildTableBlock, and buildContextBlock validate schema
     { type: 'text', text: ' 12:30:45 a:b:c ' },
     { type: 'emoji', name: '+1' },
   ]);
+
+  // 1c) rich_text 与 table 里的粗体/删除线/标题内嵌链接、代码以及链接内嵌样式不会退化成普通文本。
+  const rtNested = buildRichTextBlock(
+    [
+      '**结论：不是本次发布（含 [PR #8003](https://example.com/pr/8003)）引入的回归，见 `#1886`**',
+      '**[PR #8004](https://example.com/pr/8004)** · [**PR #8005**](https://example.com/pr/8005) · [`PR #8006`](https://example.com/pr/8006) · ~~旧 [PR #1](https://example.com/pr/1)~~',
+      '## [PR #8003](https://example.com/pr/8003) 复查',
+    ].join('\n\n'),
+    { blockId: 'rt_nested' },
+  );
+  assert.equal(rtNested.error, undefined);
+  assert.deepEqual(rtNested.block.elements[0].elements, [
+    { type: 'text', text: '结论：不是本次发布（含 ', style: { bold: true } },
+    { type: 'link', url: 'https://example.com/pr/8003', text: 'PR #8003', style: { bold: true } },
+    { type: 'text', text: '）引入的回归，见 ', style: { bold: true } },
+    { type: 'text', text: '#1886', style: { bold: true, code: true } },
+  ]);
+  assert.deepEqual(rtNested.block.elements[1].elements, [
+    { type: 'link', url: 'https://example.com/pr/8004', text: 'PR #8004', style: { bold: true } },
+    { type: 'text', text: ' · ' },
+    { type: 'link', url: 'https://example.com/pr/8005', text: 'PR #8005', style: { bold: true } },
+    { type: 'text', text: ' · ' },
+    { type: 'link', url: 'https://example.com/pr/8006', text: 'PR #8006', style: { code: true } },
+    { type: 'text', text: ' · ' },
+    { type: 'text', text: '旧 ', style: { strike: true } },
+    { type: 'link', url: 'https://example.com/pr/1', text: 'PR #1', style: { strike: true } },
+  ]);
+  assert.deepEqual(rtNested.block.elements[2].elements, [
+    { type: 'link', url: 'https://example.com/pr/8003', text: 'PR #8003', style: { bold: true } },
+    { type: 'text', text: ' 复查', style: { bold: true } },
+  ]);
+
+  // 1d) oneLineMarkdown 按可见长度截断，不把 [label](url) 拦腰截断成坏链接。
+  const longUrl = 'https://example.com/archives/C0FAKE12345/p1798160361056389?thread_ts=1792538018.731619&cid=C0FAKE12345';
+  const shortVisibleWithLongUrl = `在 [原 Slack 讨论](${longUrl}) 提出把草稿保存作为候选`;
+  assert.equal(oneLineMarkdown(shortVisibleWithLongUrl, 120), shortVisibleWithLongUrl);
+  const truncatedWithLink = oneLineMarkdown(`开头说明 [PR #8003](${longUrl}) ${'细节'.repeat(40)}`, 30);
+  assert.ok(truncatedWithLink.includes(`[PR #8003](${longUrl})`), 'link before cut must remain intact');
+  assert.ok(truncatedWithLink.endsWith('…'));
+  const truncatedAtLink = oneLineMarkdown(`前缀文字很长很长 [非常长的链接标题名称](${longUrl}) 后面还有`, 14);
+  assert.ok(truncatedAtLink.includes(`](${longUrl})`) || !truncatedAtLink.includes('](http'), 'never leave an unclosed markdown URL');
 
   // 2) table: 纯文本用 raw_text，含行内 Markdown 或 :emoji: 的单元格自动转 rich_text。
   const tbl = buildTableBlock({
