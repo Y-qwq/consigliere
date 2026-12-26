@@ -229,6 +229,20 @@ node ~/.consigliere/slack-bridge/guard-cli.mjs check
 
 ---
 
+## 可选扩展 · App Home 个人工作台、全 Bot 静默监听与 AI 起草（`home`）
+
+如果你想把轨道 1（助理账本待办）与轨道 2（所有外部 Bot `@你` + 手动 `:pushpin:` 盯盘 thread）收进同一个 Slack App Home 工作台，并开启「AI 整理」与「AI 起草（原生 Slack MCP 草稿）」：
+
+1. **确认 Slack App 配置**：使用内置 [slack-app-manifest.json](runtime/templates/slack-app-manifest.json) 创建的 App 默认已开启 **App Home Tab**，并包含 `app_home_opened`、`reaction_added`、`reaction_removed` 及 `chat:write` / `search:read.public` / `search:read.private` 权限（与 Slack 官方 MCP `https://mcp.slack.com/mcp` 通用，无需额外 OAuth 流程）。
+2. **在 `config.json` 中启用 `home` 段**：
+   - 将 `home.enabled` 设为 `true`；
+   - 将 `home.watchAllBots` 设为 `true`（Layer 0 自动静默收录除助理自身与 `USLACKBOT` 外的所有外部 Bot `@你`，不唤醒 Multica、不发 DM 噪音），或只在 `home.watchBots` 里列指定 Bot ID；
+   - 可选填 `home.brainDir`（你的个人 Brain 绝对路径），在 Home 的「Brain 现场」视图里直接浏览所有活跃现场；
+   - 「AI 整理」与「AI 起草」默认调用本机只读 `codex exec --skip-git-repo-check --sandbox read-only`（可通过 `home.aiTriageCli` / `home.aiTriageArgs` 切换其他本机只读 CLI，无需新配 API Key）。
+3. **重启 Bridge 并验证**：在 Slack 左侧打开你的助理 App 的 **Home** 标签页即可看到工作台；对任意外部 Bot 消息点 **「AI 起草」** 可把回复草稿直接写入原 thread 输入框（你扫一眼按 Enter 发出）；也可在终端运行 `node item-cli.mjs agenda` 查看 Chief of Staff 统一议程，或用 `node slack-cli.mjs draft <channel> <thread_ts|-> "<文案>"` 直接写草稿。
+
+---
+
 ## 可选扩展 · 飞书会议与录音自动总结触发器（`feishuMeeting`）
 
 如果日常使用飞书视频会议或手机飞书现场录音转录并开启智能纪要/妙记，可在 L2 的 `bridge.mjs` 中按需启用 `feishu-meeting.mjs`：
