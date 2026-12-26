@@ -1185,6 +1185,7 @@ export function buildHomeView({
   brainData = { configured: false, scenes: [] },
   health = { indicators: [], hasAlert: false },
   triageStatus = null,
+  draftStates = new Map(),
   channelNames = new Map(),
   userNames = new Map(),
   permalinks = new Map(),
@@ -1221,6 +1222,24 @@ export function buildHomeView({
   const blocks = [];
   const canFit = (n) => blocks.length + n <= MAX_HOME_BLOCKS;
   const pushAll = (list) => { for (const b of list) blocks.push(b); };
+  const draftActionBtn = (draftKey, actionId, targetId, fallbackUrl = null) => {
+    const ds = draftStates?.get?.(draftKey);
+    if (ds?.state === 'loading') return actionBtn('起草中…', 'home_noop', draftKey);
+    if (ds?.state === 'ready') {
+      const targetUrl = ds.url || fallbackUrl;
+      if (targetUrl) {
+        return {
+          type: 'button',
+          text: { type: 'plain_text', text: '去发草稿 ↗', emoji: true },
+          url: targetUrl,
+          action_id: `link_draft_${String(draftKey).replace(/[^a-zA-Z0-9_]/g, '_')}`,
+        };
+      }
+      return actionBtn('草稿已就绪', 'home_noop', draftKey);
+    }
+    if (ds?.state === 'conflict' || ds?.state === 'error') return actionBtn('重试起草', actionId, targetId);
+    return actionBtn('AI 起草', actionId, targetId);
+  };
 
   const chanLabel = (ch) => {
     const name = channelNames.get(ch);
@@ -1453,7 +1472,8 @@ export function buildHomeView({
           actionBtn('不执行', 'item_reject', item.id, 'danger'),
           staticSelect('item_more', '更多', [
             { text: '我自己来', value: `takeover:${item.id}` },
-            { text: 'AI 起草回复', value: `ai_draft:${item.id}` },
+            { text: '一键 AI 起草', value: `ai_draft:${item.id}` },
+            { text: '带意图起草', value: `ai_draft_guided:${item.id}` },
           ]),
         ],
       });
@@ -1475,9 +1495,10 @@ export function buildHomeView({
         block_id: `home_item_${item.id}`,
         elements: [
           actionBtn('已办完', 'item_resolve', item.id, 'primary'),
-          actionBtn('AI 起草', 'item_ai_draft', item.id),
+          draftActionBtn(`item:${item.id}`, 'item_ai_draft', item.id, url),
           actionBtn('忽略', 'item_stop', item.id),
           staticSelect('item_more', '更多', [
+            { text: '带意图起草', value: `ai_draft_guided:${item.id}` },
             { text: `让 ${assistantName} 办`, value: `delegate:${item.id}` },
             { text: `写指示给 ${assistantName}`, value: `revise:${item.id}` },
           ]),
@@ -1506,6 +1527,7 @@ export function buildHomeView({
       const meta = `${priPrefix}${tag}  ·  ${escapeMrkdwn(chanLabel(w.channel))}  ·  ${escapeMrkdwn(who)} ${formatRelative(w.updated_at, nowMs)}${extLinks ? `  ·  ${extLinks}` : ''}`;
       const snoozeLabel = snoozeMinutes % 60 === 0 ? `${snoozeMinutes / 60}h 后再看` : `${snoozeMinutes}m 后再看`;
       const moreOpts = [
+        { text: '带意图起草', value: `ai_draft_guided:${w.id}` },
         { text: snoozeLabel, value: `snooze:${w.id}` },
         { text: `交给 ${assistantName} 办`, value: `delegate:${w.id}` },
       ];
@@ -1518,7 +1540,7 @@ export function buildHomeView({
         block_id: `home_watch_${w.id}`,
         elements: [
           actionBtn(w.pinned ? '已看' : '已处理', 'watch_resolve', w.id, 'primary'),
-          actionBtn('AI 起草', 'watch_ai_draft', w.id),
+          draftActionBtn(`watch:${w.id}`, 'watch_ai_draft', w.id, latestUrl),
           actionBtn('忽略', 'watch_archive', w.id),
           staticSelect('watch_more', '更多', moreOpts),
         ],
@@ -1577,7 +1599,7 @@ export function buildHomeView({
         card.push({
           type: 'actions',
           block_id: `home_wait_${w.id}`,
-          elements: [actionBtn('AI 起草', 'watch_ai_draft', w.id), actionBtn('归档', 'watch_archive', w.id)],
+          elements: [draftActionBtn(`watch:${w.id}`, 'watch_ai_draft', w.id, latestUrl), actionBtn('归档', 'watch_archive', w.id)],
         });
         pushAll(card);
       }
@@ -1678,6 +1700,7 @@ export function createHomeController({
   const userNames = new Map();
   const permalinks = new Map();
   const guestPublishedAt = new Map();
+  const draftStates = new Map(); // key: `${targetKind}:${targetId}` -> { state: 'loading'|'ready'|'conflict'|'error', url, updatedAt }
   let debounceTimer = null;
   let lastFallbackPollAt = 0;
   let lastFingerprint = null;
@@ -1853,9 +1876,15 @@ export function createHomeController({
     }
     if (lookups.length) await Promise.allSettled(lookups);
 
+    // 清理超过 15 分钟的非 loading 按钮态，避免旧卡片状态长期残留。
+    const draftExpireAt = now() - 15 * 60000;
+    for (const [k, v] of draftStates.entries()) {
+      if (v.state !== 'loading' && (v.updatedAt || 0) < draftExpireAt) draftStates.delete(k);
+    }
+
     const view = buildHomeView({
       ownerName, assistantName, ownerId, items, watches, closedItemsToday, closedWatchesToday, recentMeetings, brainData, health,
-      triageStatus, channelNames, userNames, permalinks,
+      triageStatus, draftStates, channelNames, userNames, permalinks,
       nowMs: now(), timezone: ledgerCfg.workHours.timezone, snoozeMinutes: homeCfg.snoozeMinutes,
       filter: activeFilter,
     });
@@ -1897,17 +1926,22 @@ export function createHomeController({
   }
 
   // 读取原 thread 上下文 → 调用只读 AI CLI 生成回复草稿 → 经官方 Slack MCP 写入原生客户端草稿框；
-  // 撞上同频道已有草稿占位（ATTACHED_DRAFT_EXISTS）时，把拟好文案与原 thread 链接回发主人私聊，零静默失败。
-  async function runAiDraft({ channel, threadTs, guidance = '', replyToBotUserId = null }) {
+  // 原地切当前卡片按钮为「起草中…」→「去发草稿 ↗」（成功时不发私聊打扰）；
+  // 仅撞上同频道已有草稿占位（ATTACHED_DRAFT_EXISTS）或写入失败时，才把拟好文案与原 thread 链接回发主人私聊兜底。
+  async function runAiDraft({ targetKind = null, targetId = null, channel, threadTs, guidance = '', replyToBotUserId = null }) {
     if (!enabled()) return { ok: false, error: 'UNAVAILABLE' };
     if (!channel) return { ok: false, error: 'CHANNEL_REQUIRED' };
     const cleanGuidance = String(guidance || '').trim();
     if (cleanGuidance && findSecret(cleanGuidance)) return { ok: false, error: 'SECRET_PATTERN' };
     if (!userToken) return { ok: false, error: 'USER_TOKEN_MISSING' };
 
+    const draftKey = targetKind && targetId != null ? `${targetKind}:${targetId}` : null;
+    if (draftKey && draftStates.get(draftKey)?.state === 'loading') {
+      return { ok: false, error: 'ALREADY_DRAFTING' };
+    }
+
     const homeCfg = getHomeConfig();
-    const ledgerCfg = getLedgerConfig();
-    triageStatus = 'AI 正在起草回复…';
+    if (draftKey) draftStates.set(draftKey, { state: 'loading', url: null, updatedAt: now() });
     await publishForUser(ownerId).catch(() => null);
 
     try {
@@ -1964,32 +1998,29 @@ export function createHomeController({
       const draft = aiRes?.code === 0 ? parseAiDraftJson(aiRes.stdout) : null;
       if (!draft) {
         const reason = aiRes?.timedOut ? 'TIMEOUT' : 'DRAFT_PARSE_FAILED';
-        triageStatus = `AI 起草失败（${aiRes?.timedOut ? '超时' : '解析失败'}）`;
+        if (draftKey) draftStates.set(draftKey, { state: 'error', url: null, updatedAt: now() });
         await publishForUser(ownerId).catch(() => null);
         return { ok: false, error: reason };
       }
       if (findSecret(draft)) {
-        triageStatus = 'AI 草稿命中敏感内容，已拦截';
+        if (draftKey) draftStates.set(draftKey, { state: 'error', url: null, updatedAt: now() });
         await publishForUser(ownerId).catch(() => null);
         return { ok: false, error: 'SECRET_PATTERN' };
       }
 
       const targetThreadTs = channel.startsWith('D') ? null : threadTs;
       const sent = await sendDraftImpl({ fetch, userToken, channel, threadTs: targetThreadTs, message: draft });
-      const tsLabel = formatShortTime(now(), ledgerCfg.workHours.timezone);
+      const jumpUrl = permalink || sent.channel_link || null;
       const linkMd = permalink ? `[打开原 thread](${permalink})` : (sent.channel_link ? `[打开频道](${sent.channel_link})` : (chName || channel));
 
       if (sent.ok) {
-        triageStatus = `AI ${tsLabel} 草稿已写入 ${chName || channel}（去「草稿」按 Enter 发送）`;
+        if (draftKey) draftStates.set(draftKey, { state: 'ready', url: jumpUrl, updatedAt: now() });
         await publishForUser(ownerId).catch(() => null);
-        if (typeof notifyOwner === 'function') {
-          await notifyOwner(`✏️ **AI 草稿已写入**（${chName || channel} · ${linkMd}）\n\n> ${draft.replace(/\n/g, '\n> ')}\n\n去 Slack 侧边栏「草稿」或点原 thread 按 Enter 即可发出。`).catch(() => null);
-        }
         return { ok: true, draft, channel, thread_ts: targetThreadTs, channel_link: sent.channel_link || null };
       }
 
       if (sent.error === 'ATTACHED_DRAFT_EXISTS') {
-        triageStatus = `AI ${tsLabel} 草稿已发私聊（${chName || channel} 已有旧草稿占位）`;
+        if (draftKey) draftStates.set(draftKey, { state: 'conflict', url: jumpUrl, updatedAt: now() });
         await publishForUser(ownerId).catch(() => null);
         if (typeof notifyOwner === 'function') {
           await notifyOwner(`📝 **AI 草稿已拟好**（${chName || channel} 已有旧草稿占位，Slack 不允许 API 覆盖）\n\n**直达**：${linkMd}\n\n\`\`\`\n${draft}\n\`\`\`\n\n可直接复制粘贴，或清掉该频道旧草稿后再试。`).catch(() => null);
@@ -1997,7 +2028,7 @@ export function createHomeController({
         return { ok: false, error: 'ATTACHED_DRAFT_EXISTS', draft, channel, thread_ts: targetThreadTs };
       }
 
-      triageStatus = `AI 草稿写入失败（${sent.error}），文案已发私聊`;
+      if (draftKey) draftStates.set(draftKey, { state: 'error', url: jumpUrl, updatedAt: now() });
       await publishForUser(ownerId).catch(() => null);
       if (typeof notifyOwner === 'function') {
         await notifyOwner(`⚠️ **AI 草稿写入 Slack 失败（${sent.error}）**，已为你保留文案（${linkMd}）：\n\n\`\`\`\n${draft}\n\`\`\``).catch(() => null);
@@ -2005,7 +2036,7 @@ export function createHomeController({
       return { ok: false, error: sent.error, draft };
     } catch (err) {
       logger.error('[bridge] AI draft error:', err?.message || 'AI_DRAFT_FAILED');
-      triageStatus = 'AI 起草出错，请稍后重试';
+      if (draftKey) draftStates.set(draftKey, { state: 'error', url: null, updatedAt: now() });
       await publishForUser(ownerId).catch(() => null);
       return { ok: false, error: 'AI_DRAFT_FAILED' };
     }

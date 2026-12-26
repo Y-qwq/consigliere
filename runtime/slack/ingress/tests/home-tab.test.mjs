@@ -616,8 +616,8 @@ test('applyHomeSettings & bridge Modal 集成: AI 起草弹窗、快捷交办、
   wDb.closeDb();
   assert.equal(multicaCreated.length, 0, 'Layer 0 Bot 静默入账不应唤醒 Multica');
 
-  // 2. 点 AI 起草打开 Modal（带结构化 rich_text 上下文，输入框可选，记录 replyToBotUserId）
-  await emit({ type: 'block_actions', user: { id: OWNER }, trigger_id: 'trig-1', actions: [{ action_id: 'watch_ai_draft', value: String(wId) }] });
+  // 2. 从「更多」下拉菜单点「带意图起草」打开 Modal（带结构化 rich_text 上下文，输入框可选，记录 replyToBotUserId）
+  await emit({ type: 'block_actions', user: { id: OWNER }, trigger_id: 'trig-1', actions: [{ action_id: 'watch_more', selected_option: { value: `ai_draft_guided:${wId}` } }] });
   const draftModal = openedModals.at(-1).view;
   assert.equal(draftModal.callback_id, 'home_ai_draft_modal');
   assert.equal(draftModal.blocks[0].type, 'rich_text');
@@ -822,7 +822,7 @@ test('sendSlackDraft & slack-cli draft/draft-item: 成功写入、旧草稿冲�
   assert.equal(r5.output.error, 'SECRET_PATTERN');
 });
 
-test('homeCtrl.runAiDraft: AI 拟稿写入原生草稿 + ATTACHED_DRAFT_EXISTS 私聊降级', async (t) => {
+test('homeCtrl.runAiDraft: 原地按钮态（起草中…→去发草稿 ↗）、成功不发私聊 + 冲突才私聊降级', async (t) => {
   const dir = tempDir(t);
   let clock = Date.UTC(2026, 11, 26, 4, 0);
   const dbFile = path.join(dir, 'items.sqlite');
@@ -832,13 +832,17 @@ test('homeCtrl.runAiDraft: AI 拟稿写入原生草稿 + ATTACHED_DRAFT_EXISTS �
 
   assert.equal(parseAiDraftJson(`\`\`\`json\n{"draft":"<@${TEAM_BOT}> 同意，请合并"}\n\`\`\``), `<@${TEAM_BOT}> 同意，请合并`);
 
+  const w = watchStore.recordBotMention(OWNER, { channel: CH_DEV, threadTs: '10.1', messageTs: '10.1', senderId: TEAM_BOT, text: 'PR 已验收，请确认是否合并？' });
+
   const notices = [];
   const capturedPrompts = [];
+  const publishedViews = [];
   let draftResult = { ok: true, channel_link: `https://app.slack.com/client/T1/${CH_DEV}` };
 
-  const mockFetch = async (url) => {
+  const mockFetch = async (url, init = {}) => {
     const method = url.replace('https://slack.com/api/', '').split('?')[0];
     const ok = (data) => ({ ok: true, json: async () => ({ ok: true, ...data }) });
+    if (method === 'views.publish') { publishedViews.push(JSON.parse(init.body).view); return ok({}); }
     if (method === 'conversations.info') return ok({ channel: { id: CH_DEV, name: 'team-dev' } });
     if (method === 'conversations.replies') return ok({ messages: [{ ts: '10.1', user: TEAM_BOT, bot_id: 'B1', text: 'PR 已验收，请确认是否合并？' }] });
     if (method === 'users.info') return ok({ user: { id: TEAM_BOT, real_name: 'Team Bot' } });
@@ -861,19 +865,24 @@ test('homeCtrl.runAiDraft: AI 拟稿写入原生草稿 + ATTACHED_DRAFT_EXISTS �
     logger: { log: () => {}, error: () => {} },
   });
 
-  // 1. 成功写入草稿
-  const okRes = await ctrl.runAiDraft({ channel: CH_DEV, threadTs: '10.1', guidance: '同意合并，补单测', replyToBotUserId: TEAM_BOT });
+  // 1. 成功写入草稿：过程先刷新为卡片按钮「起草中…」，完成后切为「去发草稿 ↗」URL 按钮，且不发私聊打扰
+  const okRes = await ctrl.runAiDraft({ targetKind: 'watch', targetId: w.id, channel: CH_DEV, threadTs: '10.1', guidance: '同意合并，补单测', replyToBotUserId: TEAM_BOT });
   assert.equal(okRes.ok, true);
   assert.ok(capturedPrompts[0].includes(TEAM_BOT));
-  assert.ok(notices.at(-1).includes('AI 草稿已写入'));
+  assert.equal(notices.length, 0, '成功写入草稿不应再发私聊提醒');
+  assert.ok(JSON.stringify(publishedViews[0]).includes('起草中…'));
+  assert.ok(JSON.stringify(publishedViews.at(-1)).includes('去发草稿 ↗'));
+  assert.ok(JSON.stringify(publishedViews.at(-1)).includes('https://example.slack.com/archives/C1/p101'));
 
-  // 2. 撞上同频道旧草稿：降级把文案发到主人私聊
+  // 2. 撞上同频道旧草稿：按钮切为「重试起草」，并把兜底文案发到主人私聊
   draftResult = { ok: false, error: 'ATTACHED_DRAFT_EXISTS' };
-  const conflictRes = await ctrl.runAiDraft({ channel: CH_DEV, threadTs: '10.1', guidance: '同意合并', replyToBotUserId: TEAM_BOT });
+  const conflictRes = await ctrl.runAiDraft({ targetKind: 'watch', targetId: w.id, channel: CH_DEV, threadTs: '10.1', guidance: '同意合并', replyToBotUserId: TEAM_BOT });
   assert.equal(conflictRes.ok, false);
   assert.equal(conflictRes.error, 'ATTACHED_DRAFT_EXISTS');
-  assert.ok(notices.at(-1).includes('旧草稿占位'));
-  assert.ok(notices.at(-1).includes('同意按方案 A 合并'));
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].includes('旧草稿占位'));
+  assert.ok(notices[0].includes('同意按方案 A 合并'));
+  assert.ok(JSON.stringify(publishedViews.at(-1)).includes('重试起草'));
 });
 
 test('item-cli agenda & watch-done/watch-ignore/watch-snooze: Chief of Staff 统一议程与轨道 2 批处理', (t) => {

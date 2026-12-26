@@ -771,6 +771,8 @@ async function handleInteractive(payload) {
     if (!meta.channel || (guidance && findSecret(guidance))) return;
     trace('interactive', receipt, { action: 'home_ai_draft_submit', target: meta.targetKind, id: meta.targetId, has_guidance: Boolean(guidance) });
     homeCtrl.runAiDraft({
+      targetKind: meta.targetKind || null,
+      targetId: meta.targetId || null,
       channel: meta.channel,
       threadTs: meta.threadTs,
       guidance,
@@ -884,8 +886,8 @@ async function handleInteractive(payload) {
   const action = Array.isArray(payload.actions) ? payload.actions[0] : null;
   if (!action?.action_id) return;
   let actionId = action.action_id;
-  // 纯外链 URL 按钮由 Slack 客户端直接打开浏览器，不走后端交互处理。
-  if (actionId.startsWith('link_')) return;
+  // 纯外链 URL 按钮与占位态按钮（如「起草中…」）不触发后端动作。
+  if (actionId.startsWith('link_') || actionId === 'home_noop') return;
   let value = String(action.selected_option?.value ?? action.value ?? '');
 
   // 将「更多」下拉菜单的分发值（如 delegate:12 / snooze:5）规范化为对应的常规 actionId 与 value。
@@ -938,6 +940,14 @@ async function handleInteractive(payload) {
     }
     const homeCfg = readHomeConfig(CONFIG_FILE);
     if (actionId === 'watch_ai_draft') {
+      trace('interactive', receipt, { action: actionId, watch_id: watch.id, result: 'started' });
+      homeCtrl.runAiDraft({
+        targetKind: 'watch', targetId: watch.id, channel: watch.channel, threadTs: watch.thread_ts,
+        replyToBotUserId: watch.latest_is_bot ? watch.latest_user : null,
+      }).catch((err) => console.error('[bridge] Watch AI draft error:', err?.message || 'AI_DRAFT_FAILED'));
+      return;
+    }
+    if (actionId === 'watch_ai_draft_guided') {
       const opened = await homeCtrl.openAiDraftModal(payload.trigger_id, {
         targetKind: 'watch', targetId: watch.id, channel: watch.channel, threadTs: watch.thread_ts,
         title: watch.title ? `起草 ${watch.title}` : 'AI 起草回复',
@@ -1069,6 +1079,20 @@ async function handleInteractive(payload) {
   }
 
   if (actionId === 'item_ai_draft') {
+    if (!['awaiting_owner', 'awaiting_approval'].includes(item.status)) {
+      await refreshHomeNow();
+      trace('interactive', receipt, { action: actionId, item_id: item.id, result: 'stale' });
+      return;
+    }
+    trace('interactive', receipt, { action: actionId, item_id: item.id, result: 'started' });
+    homeCtrl.runAiDraft({
+      targetKind: 'item', targetId: item.id, channel: item.channel, threadTs: item.thread_ts,
+      replyToBotUserId: item.requester_kind === 'bot' ? item.requester : null,
+    }).catch((err) => console.error('[bridge] Item AI draft error:', err?.message || 'AI_DRAFT_FAILED'));
+    return;
+  }
+
+  if (actionId === 'item_ai_draft_guided') {
     if (!['awaiting_owner', 'awaiting_approval'].includes(item.status)) {
       await refreshHomeNow();
       trace('interactive', receipt, { action: actionId, item_id: item.id, result: 'stale' });
