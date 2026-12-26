@@ -163,7 +163,7 @@ export function runItemCli(argv, { baseDir = BASE_DIR, now = () => Date.now(), s
 
 // 记账之后对外的两步由命令自己做，不靠 bot 记得；做不成只在输出里写明，不影响记账。
 // - 记成自动档：在原消息上加 :eyes:，表示助理接手在办。输出 eyes。
-// - 结掉、叫停或核实后结掉（resolve）：去掉助理加过的 :eyes:（自动档加的和 bot 私聊里 bot 加的），Owner 自己加的不动。输出 eyes：
+// - 结掉、叫停、核实后结掉（resolve），或对已加过 :eyes: 的事项记成知会（outcome fyi）：去掉助理加过的 :eyes:（自动档加的和 bridge 交接时 bot 加的），Owner 自己加的不动。输出 eyes：
 //   removed 已去掉；none 助理没加过；failed 没去掉。
 // - 需要 Owner：记成半自动或手动（他没有已经确认），或结掉一件助理自动办的、他确认后执行的事，经 bot 私聊告诉他。输出 notice：
 //   sent 已发出；off bot 通道没开；not_needed 不用发；failed 没发出去。
@@ -192,7 +192,11 @@ export async function runItemCommand(argv, options = {}) {
     } catch {}
     out = { ...out, eyes };
   }
-  if ((command === 'close' || command === 'stop' || (command === 'resolve' && !quiet)) && result.item) {
+  const removeEyes = command === 'close'
+    || command === 'stop'
+    || (command === 'resolve' && !quiet)
+    || (command === 'outcome' && outcome === 'fyi' && Boolean(result.item?.eyes_by));
+  if (removeEyes && result.item) {
     let eyes = 'failed';
     try {
       const { output } = await runCli(['uneyes-item', id], options);

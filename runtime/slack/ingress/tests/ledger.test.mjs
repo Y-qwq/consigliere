@@ -608,6 +608,43 @@ test("with the bot channel on, Owner mentioning Siri or himself gets the bot's :
   assert.equal(f.wakes.length, 4);
 });
 
+test("trustedBots mentions get the bot's :eyes: immediately on handoff (both user-id and bot-id matched), without duplicating on retry or failing outside channels", async (t) => {
+  const f = fixture(t, {
+    entries: ['mention'],
+    ownerChannel: 'slack_bot',
+    trustedBots: ['UFAKETRUSTED', 'BFAKETRUSTED'],
+    rewakeMinutes: 30,
+  }, {
+    users: { UFAKETRUSTED: { is_bot: true }, UFAKEASKER: {} },
+    reactionError: (channel) => (channel === 'CFAKEOUTSIDE' ? 'not_in_channel' : null),
+  });
+  await f.bridge.scanLedger();
+  // user ID 命中 trustedBots（如告警 bot）：交接给 Siri 后 bot 立刻加 :eyes: 并记 eyes_by='bot'。
+  await f.deliver(f.bridge, mention('294.10', { user: 'UFAKETRUSTED', bot_id: 'BFAKEOTHER', subtype: 'bot_message' }));
+  // 仅 bot_id 命中 trustedBots（无 user）：同样在交接时立刻加 :eyes:。
+  await f.deliver(f.bridge, mention('294.11', { user: undefined, bot_id: 'BFAKETRUSTED', subtype: 'bot_message' }));
+  // bot 不在的频道：跳过加 :eyes: 且不报错。
+  await f.deliver(f.bridge, mention('294.12', { channel: 'CFAKEOUTSIDE', user: 'UFAKETRUSTED', bot_id: 'BFAKEOTHER', subtype: 'bot_message' }));
+  // 普通同事 @Owner：不由 bridge 抢先加 :eyes:。
+  await f.deliver(f.bridge, mention('294.13', { user: 'UFAKEASKER' }));
+  assert.deepEqual(
+    f.reactions.map((r) => [r.channel, r.timestamp, r.name, r.token]),
+    [
+      ['CFAKECHAN1', '294.10', 'eyes', 'Bearer fake-bot-token'],
+      ['CFAKECHAN1', '294.11', 'eyes', 'Bearer fake-bot-token'],
+    ],
+  );
+  assert.deepEqual(
+    f.rows().map((r) => [r.message_ts, r.eyes_by]),
+    [['294.10', 'bot'], ['294.11', 'bot'], ['294.12', null], ['294.13', null]],
+  );
+  assert.equal(f.logs.filter((l) => l.includes('Owner channel error')).length, 0);
+  // 重新唤醒时不重复加 :eyes:。
+  f.clock.t += 31 * MIN;
+  await f.bridge.scanLedger();
+  assert.equal(f.reactions.length, 2);
+});
+
 test("someone else mentioning Siri is not taken on; the bot marks that message with :x:, only where the bot is", async (t) => {
   const f = fixture(t, { entries: ['mention', 'dm', 'eyes', 'self'], ownerChannel: 'slack_bot' }, { reactionError: (channel) => (channel === 'DFAKEDM001' ? 'channel_not_found' : null) });
   await f.bridge.scanLedger();

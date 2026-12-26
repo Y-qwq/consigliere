@@ -493,6 +493,37 @@ test("the bot's eyes on Owner's message in the bot's DM come off with the bot's 
   assert.deepEqual(removed.map((c) => [c.body.channel, c.body.timestamp, c.token]), [['DFAKEBOT01', '610.1', 'fake-bot-token']]);
 });
 
+test("bot eyes added on handoff are reused on outcome auto (without overwriting eyes_by) and removed when archived as fyi", async (t) => {
+  const f = fixture(t, { slack: botSlack(), bot: true });
+  const record = (...argv) => runItemCommand(argv, { baseDir: f.baseDir, env: {}, fetch: f.fetch, now: f.now });
+  const addBotEyes = (messageTs) => f.withStore((store) => {
+    const { item } = store.record({ channel: 'CFAKECHAN1', messageTs, threadTs: messageTs, conversation: `CFAKECHAN1:${messageTs}`, requester: 'UFAKETRUSTED', entry: 'mention' });
+    store.enrich(item.id, { requesterKind: 'member' });
+    store.setEyes(item.id, 'bot');
+    return store.get(item.id);
+  });
+  // bridge 交接时已由 bot 加过 :eyes:：即使 channelIdentity 默认为 owner，outcome auto 也不重复加或改写成 user，结单仍用 bot token 撤回。
+  const autoItem = addBotEyes('611.1');
+  const autoRes = await record('outcome', String(autoItem.id), 'auto', '--topic', 'trusted alert');
+  assert.equal(autoRes.eyes, 'already_there');
+  assert.equal(f.calls.filter((c) => c.method === 'reactions.add').length, 0);
+  assert.equal(f.withStore((store) => store.get(autoItem.id)).eyes_by, 'bot');
+  const closed = await record('close', String(autoItem.id), '--evidence', 'synthetic');
+  assert.equal(closed.eyes, 'removed');
+  assert.equal(f.withStore((store) => store.get(autoItem.id)).eyes_by, null);
+
+  // bridge 交接时已加过 :eyes: 的事项被记为 fyi 时，直接一并撤回 :eyes:。
+  const fyiItem = addBotEyes('611.2');
+  const fyiRes = await record('outcome', String(fyiItem.id), 'fyi', '--topic', 'noise alert');
+  assert.deepEqual([fyiRes.item.status, fyiRes.eyes], ['done', 'removed']);
+  assert.equal(f.withStore((store) => store.get(fyiItem.id)).eyes_by, null);
+  const removed = f.calls.map((c, i) => ({ ...c, token: f.tokens[i] })).filter((c) => c.method === 'reactions.remove');
+  assert.deepEqual(
+    removed.map((c) => [c.body.channel, c.body.timestamp, c.token]),
+    [['CFAKECHAN1', '611.1', 'fake-bot-token'], ['CFAKECHAN1', '611.2', 'fake-bot-token']],
+  );
+});
+
 // 能上传文件的虚构 Slack：每次要上传地址给一个新的文件编号。
 // 分享成功后，thread 里出现一条带着这些文件的消息（ts 950.1）。
 function fileSlack(base = () => ({ ok: true, ts: '900.1', channel: 'CFAKECHAN1' }), { share = () => ({ ok: true }) } = {}) {

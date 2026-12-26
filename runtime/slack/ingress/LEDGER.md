@@ -131,8 +131,8 @@ bridge 在 ACK 之后、唤醒之前调用 `users.info` 识别发送者身份并
 
 - **自动添加**：
   - `item-cli outcome <id> auto` 成功时由程序自动在原消息加 `:eyes:`（半自动/手动/知会不加）。
-  - Owner 主动交办（Bot DM、或 Bot 所在频道里 `@Siri`/`@自己`）在 bridge 成功交接给 Siri 后，由 Bot 立即加 `:eyes:` 给出已接单反馈。
-- **自动撤回**：事项执行 `close`、`stop`、非 `--quiet` 的 `resolve`，或命中 `autoResolve` 自动结单时，程序按 `eyes_by`（`bot` 或 `user`）自动撤回助理加过的 `:eyes:`；原消息原本就有的 `:eyes:`（多为 Owner 自己所加）不记录也不撤回。
+  - Owner 主动交办（Bot DM、或 Bot 所在频道里 `@Siri`/`@自己`）以及 `trustedBots` 白名单内 Bot 的 `@Owner` / `@用户组` 提醒（如告警 Bot），在 bridge 成功交接给 Siri 后，由 Bot 立即加 `:eyes:` 给出已接单反馈（Bot 不在的频道不加）。
+- **自动撤回**：事项执行 `close`、`stop`、非 `--quiet` 的 `resolve`、命中 `autoResolve` 自动结单，或对已加过 `:eyes:` 的事项执行 `outcome fyi` 直接结单时，程序按 `eyes_by`（`bot` 或 `user`）自动撤回助理加过的 `:eyes:`；原消息原本就有的 `:eyes:`（多为 Owner 自己所加）不记录也不撤回。
 
 ## 账本状态机与 `item-cli.mjs`
 
@@ -162,7 +162,7 @@ node item-cli.mjs brief [--since <ISO>]
 | `outcome auto` | `in_progress` | 非 `member`/`owner`（且非 Owner 交办/已批准）硬拦 `NOT_MEMBER`；同步加 `:eyes:` 并排首次回头看 |
 | `outcome semi` | `awaiting_approval` | 批准前执行 `dispatch` / `close` / `outcome auto` / `send-item` 均硬拦 `NOT_APPROVED`；Owner 点「改指令」提交意见后暂切 `in_progress`（主楼变 `🔵 按意见处理中`、清按钮、会话切 `processing`、排 `lookback`），但未 `approve` 前硬锁照旧生效 |
 | `outcome manual` | `awaiting_owner` | 推送主楼状态卡并排提醒；经 `approve` 后可转交给 Siri 进入 `in_progress` |
-| `outcome fyi` | `done` | 静默归档，进入每日简报计数 |
+| `outcome fyi` | `done` | 静默归档，进入每日简报计数；若 bridge 交接时已加 `:eyes:` 一并自动撤回 |
 | `ask` | `awaiting_requester` | 仅限 `member`/`owner` 且非待审批状态；请求方在同对话回复即自动回 `in_progress` 唤回 Siri |
 | `close` / `resolve` | `done` | 自动撤助理 `:eyes:` 并刷新主楼卡片；`resolve --quiet` 只写账本不调 Slack（供只读 Brain Daily 用） |
 | `stop` | `stopped` | 自动撤助理 `:eyes:` 并刷新主楼卡片 |

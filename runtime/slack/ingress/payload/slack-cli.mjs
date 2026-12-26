@@ -1137,6 +1137,8 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
       // bot 私聊里交办的事不加：回复本来就由 bot 发在那里。
       const who = await speakerFor(ownerFor(store), store, item);
       if (who.speaker === 'bot_dm') return { code: 0, output: { ok: true, item_id: item.id, added: false, not_needed: true } };
+      // bridge 交接时已由 bot 加过 :eyes:（如频道里 self 或 trustedBots 提醒）：直接复用，不重复发请求，也不因 channelIdentity='owner' 误改成 Owner 的账号。
+      if (item.eyes_by === 'bot') return { code: 0, output: { ok: true, item_id: item.id, added: false, by: 'bot' } };
       if (who.error) return { code: 1, output: { ok: false, error: who.error, item_id: item.id } };
       // 频道里先由 bot 加：它和 Owner 是不同的 Slack 用户，已经有了说明是 bot 自己加的。
       // 加表情要 bot 在频道里（chat:write.public 只管发消息）；bot 不在的频道由 Owner 的账号加，不为加 eyes 去加入频道

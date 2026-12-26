@@ -635,7 +635,7 @@ function taskText(mention, conversation, items, reason, botChannel, created, ext
 }
 
 // 把一个对话里的几件事交给它的任务。返回是否送到；送不到时告诉 Owner，事项由调用方放回攒批。
-async function deliver(store, conversation, items, reason, extraNote = null) {
+async function deliver(store, conversation, items, reason, extraNote = null, { acknowledgeIds = null } = {}) {
   const first = items[0];
   const at = { channel: first.channel, ts: first.message_ts, thread_ts: first.thread_ts };
   const mc = multica();
@@ -679,11 +679,17 @@ async function deliver(store, conversation, items, reason, extraNote = null) {
     trace('delivered', at, { reason, action, task, items: items.map((item) => item.id) });
     // 交给 Siri 了：bot 私聊里对应的会话显示在办（Slack 的 "Working…"）。
     await syncSessions(store, items);
-    // Owner 交办的话（bot 私聊里说的、频道里 @Siri 或 @自己），交给 Siri 之后由 bot 加 :eyes:：他据此知道收到了、助理在办。
-    // 两处同一个逻辑（Owner 2026-11-20）。只由 bot 加：bot 不在的频道、和同事的私聊、自 DM 里不加，也不改用 Owner 的账号，
-    // 否则他本人的 :eyes: 会被当成新的交办。交不出去就不加，另有故障提醒。只管第一次交出去，重新唤醒和回头看不重复加。
+    // Owner 交办的话（bot 私聊里说的、频道里 @Siri 或 @自己）以及 trustedBots 白名单内 bot 的 @提醒（如告警 bot），
+    // 交给 Siri 之后由 bot 立即加 :eyes:：他据此知道已接单、助理在办（不等模型启动并执行 outcome auto）。
+    // 只由 bot 加：bot 不在的频道、和同事的私聊、自 DM 里不加，也不改用 Owner 的账号，否则他本人的 :eyes: 会被当成新的交办。
+    // 交不出去就不加，另有故障提醒。只管第一次交出去，已有 eyes_by、重新唤醒和回头看不重复加。
     if (!['rewake', 'lookback', 'answered', 'unanswered'].includes(reason)) {
-      for (const item of items.filter((i) => (botChannel && i.channel === botChannel) || i.entry === 'self')) {
+      const trustedBots = readLedgerConfig(CONFIG_FILE).trustedBots;
+      const shouldAck = (i) => (botChannel && i.channel === botChannel)
+        || i.entry === 'self'
+        || ((i.entry === 'mention' || i.entry === 'group') && ((i.requester && trustedBots.includes(i.requester)) || Boolean(acknowledgeIds?.has(i.id))));
+      for (const item of items.filter(shouldAck)) {
+        if (item.eyes_by) continue;
         const result = await owner.acknowledge(item);
         if (result.added) store.setEyes(item.id, 'bot');
         else if (!['off', 'not_in_channel', 'channel_not_found'].includes(result.reason)) console.error('[bridge] Owner channel error:', result.reason);
@@ -1236,7 +1242,8 @@ async function processPending(state, payload, receipt) {
     return;
   }
   trace('matched', { ...receipt, thread_ts: threadTs }, { trigger_reason: triggerReason, item_id: id });
-  if (!(await deliver(store, conversation, [store.get(id)], triggerReason))) {
+  const acknowledgeIds = trusted && (pending.entry === 'mention' || pending.entry === 'group') ? new Set([id]) : null;
+  if (!(await deliver(store, conversation, [store.get(id)], triggerReason, null, { acknowledgeIds }))) {
     try { store.releaseWake([id]); } catch { ledgerError('LEDGER_WRITE_FAILED'); }
   }
   homeCtrl.scheduleRefresh();
