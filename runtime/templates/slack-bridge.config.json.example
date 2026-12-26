@@ -37,6 +37,7 @@
   "home": {
     "enabled": false,
     "pinReaction": "pushpin",
+    "watchAllBots": false,
     "watchBots": [],
     "fyiPatterns": [
       "\\bFYI\\b"

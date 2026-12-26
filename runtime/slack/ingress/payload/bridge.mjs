@@ -340,6 +340,7 @@ const owner = createOwnerChannel({
 const homeCtrl = createHomeController({
   fetch, botToken: SLACK_BOT_TOKEN, userToken: SLACK_USER_TOKEN,
   ownerId: OWNER_USER_ID, ownerName: OWNER.name, assistantName: OWNER.assistantName,
+  assistantBotUserId: OWNER.assistantBotUserId,
   baseDir,
   getRawConfig: readConfig,
   getItemsStore: () => ledgerStore(),
@@ -348,6 +349,7 @@ const homeCtrl = createHomeController({
   getLedgerConfig: () => readLedgerConfig(CONFIG_FILE),
   isPausedChannel,
   selfDmChannels: SELF_DM_CHANNELS,
+  notifyOwner: (text) => owner.tell(text),
   now,
   logger: console,
 });
@@ -440,12 +442,16 @@ async function processHomeEvent(ev, receipt) {
   const text = ev.text || '';
   const blocksStr = ev.blocks ? JSON.stringify(ev.blocks) : '';
   const senderId = ev.user || ev.bot_id || null;
-  const isBotMsg = Boolean(ev.bot_id || ev.subtype === 'bot_message' || (senderId && homeCfg.watchBots.includes(senderId)));
-  const links = extractThreadLinks(text, ev.blocks);
-  const title = extractTicketHint(text);
   const mentionsOwner = text.includes(`<@${OWNER_USER_ID}>`) || blocksStr.includes(`<@${OWNER_USER_ID}>`);
   const groupMention = ledgerCfg.mentionGroups.some((id) => text.includes(`<!subteam^${id}`) || blocksStr.includes(`"usergroup_id":"${id}"`));
-  const fromWatchBot = Boolean(homeCfg.watchBots.length && [ev.user, ev.bot_id].some((id) => id && homeCfg.watchBots.includes(id)));
+  const explicitWatchBot = Boolean(homeCfg.watchBots.length && [ev.user, ev.bot_id].some((id) => id && homeCfg.watchBots.includes(id)));
+  let isBotMsg = Boolean(ev.bot_id || ev.subtype === 'bot_message' || explicitWatchBot);
+  if (!isBotMsg && homeCfg.watchAllBots && (mentionsOwner || groupMention) && ev.user && ev.user !== OWNER_USER_ID && ev.user !== 'USLACKBOT') {
+    if ((await requesterKind(ev.user, null)) === 'bot') isBotMsg = true;
+  }
+  const links = extractThreadLinks(text, ev.blocks);
+  const title = extractTicketHint(text);
+  const fromWatchBot = explicitWatchBot || Boolean(homeCfg.watchAllBots && isBotMsg && senderId && senderId !== OWNER_USER_ID && senderId !== 'USLACKBOT');
 
   if (fromWatchBot && (mentionsOwner || groupMention)) {
     const fyi = isFyiMessage(text, { fyiPatterns: homeCfg.fyiPatterns, autoResolve: ledgerCfg.autoResolve });
@@ -757,37 +763,19 @@ async function handleInteractive(payload) {
   }
   const store = ledgerStore();
 
-  if (payload.type === 'view_submission' && payload.view?.callback_id === 'home_quick_reply_modal') {
+  // AI 起草弹窗提交：异步生成草稿并经官方 Slack MCP 写入原 thread 输入框（撞旧草稿时降级发私聊）。
+  if (payload.type === 'view_submission' && payload.view?.callback_id === 'home_ai_draft_modal') {
     let meta = {};
     try { meta = JSON.parse(payload.view.private_metadata || '{}'); } catch {}
-    const replyText = String(payload.view?.state?.values?.reply_block?.reply_input?.value || '').trim();
-    const opts = payload.view?.state?.values?.options_block?.options_input?.selected_options || [];
-    const autoClose = opts.some((o) => o?.value === 'auto_close');
-    if (!replyText || !meta.channel || findSecret(replyText)) return;
-    const sent = await homeCtrl.sendQuickReply({ channel: meta.channel, threadTs: meta.threadTs, text: replyText });
-    if (!sent.ok) {
-      await owner.tell(`快捷回复发送失败（${sent.error}），原文未发往频道。`).catch(() => null);
-      trace('interactive', receipt, { action: 'home_quick_reply_submit', result: sent.error });
-      return;
-    }
-    if (autoClose) {
-      if (meta.targetKind === 'watch') {
-        const wStore = watchStore();
-        wStore?.recordThreadActivity(OWNER_USER_ID, {
-          channel: meta.channel, threadTs: meta.threadTs, messageTs: sent.ts || String(now() / 1000),
-          senderId: OWNER_USER_ID, isBot: false, text: replyText,
-        });
-      } else if (meta.targetKind === 'item' && store) {
-        const current = store.get(meta.targetId);
-        if (current && ['awaiting_owner', 'awaiting_approval'].includes(current.status)) {
-          const resolved = store.resolveVerified(current.id, `${OWNER.name} 已在工作台快捷回复`);
-          await owner.removeEyes(resolved).catch(() => null);
-          await owner.refreshHead(resolved).catch(() => null);
-        }
-      }
-    }
-    await refreshHomeNow();
-    trace('interactive', receipt, { action: 'home_quick_reply_submit', target: meta.targetKind, id: meta.targetId, auto_close: autoClose });
+    const guidance = String(payload.view?.state?.values?.guidance_block?.guidance_input?.value || '').trim();
+    if (!meta.channel || (guidance && findSecret(guidance))) return;
+    trace('interactive', receipt, { action: 'home_ai_draft_submit', target: meta.targetKind, id: meta.targetId, has_guidance: Boolean(guidance) });
+    homeCtrl.runAiDraft({
+      channel: meta.channel,
+      threadTs: meta.threadTs,
+      guidance,
+      replyToBotUserId: meta.replyToBotUserId || null,
+    }).catch((err) => console.error('[bridge] Home AI draft error:', err?.message || 'AI_DRAFT_FAILED'));
     return;
   }
 
@@ -820,7 +808,9 @@ async function handleInteractive(payload) {
 
   if (payload.type === 'view_submission' && payload.view?.callback_id === 'home_settings_modal') {
     const vals = payload.view?.state?.values || {};
+    const watchAllOpts = vals.watch_all_bots_block?.watch_all_bots_input?.selected_options || [];
     const saved = applyHomeSettings(CONFIG_FILE, {
+      watchAllBots: watchAllOpts.some((o) => o?.value === 'watch_all_bots'),
       watchBotsRaw: vals.watch_bots_block?.watch_bots_input?.value || '',
       snoozeMinutesRaw: vals.snooze_block?.snooze_input?.value || '',
       fyiPatternsRaw: vals.fyi_block?.fyi_input?.value || '',
@@ -947,10 +937,11 @@ async function handleInteractive(payload) {
       return;
     }
     const homeCfg = readHomeConfig(CONFIG_FILE);
-    if (actionId === 'watch_quick_reply') {
-      const opened = await homeCtrl.openQuickReplyModal(payload.trigger_id, {
+    if (actionId === 'watch_ai_draft') {
+      const opened = await homeCtrl.openAiDraftModal(payload.trigger_id, {
         targetKind: 'watch', targetId: watch.id, channel: watch.channel, threadTs: watch.thread_ts,
-        title: watch.title ? `回复 ${watch.title}` : '快捷回复',
+        title: watch.title ? `起草 ${watch.title}` : 'AI 起草回复',
+        replyToBotUserId: watch.latest_is_bot ? watch.latest_user : null,
       });
       trace('interactive', receipt, { action: actionId, watch_id: watch.id, result: opened.ok ? 'modal_opened' : opened.error });
       return;
@@ -1077,15 +1068,16 @@ async function handleInteractive(payload) {
     return;
   }
 
-  if (actionId === 'item_quick_reply') {
+  if (actionId === 'item_ai_draft') {
     if (!['awaiting_owner', 'awaiting_approval'].includes(item.status)) {
       await refreshHomeNow();
       trace('interactive', receipt, { action: actionId, item_id: item.id, result: 'stale' });
       return;
     }
-    const opened = await homeCtrl.openQuickReplyModal(payload.trigger_id, {
+    const opened = await homeCtrl.openAiDraftModal(payload.trigger_id, {
       targetKind: 'item', targetId: item.id, channel: item.channel, threadTs: item.thread_ts,
-      title: item.topic ? `回复 ${item.topic}` : `回复 #${item.id}`,
+      title: item.topic ? `起草 ${item.topic}` : `起草 #${item.id}`,
+      replyToBotUserId: item.requester_kind === 'bot' ? item.requester : null,
     });
     trace('interactive', receipt, { action: actionId, item_id: item.id, result: opened.ok ? 'modal_opened' : opened.error });
     return;
@@ -1465,10 +1457,9 @@ function validateHomeModalSubmission(payload) {
   if (payload?.type !== 'view_submission' || payload?.user?.id !== OWNER_USER_ID) return null;
   const cb = payload.view?.callback_id;
   const vals = payload.view?.state?.values || {};
-  if (cb === 'home_quick_reply_modal') {
-    const replyText = String(vals.reply_block?.reply_input?.value || '').trim();
-    if (!replyText) return { reply_block: '回复内容不能为空' };
-    if (findSecret(replyText)) return { reply_block: '内容疑似包含密钥或凭据，已阻止发送' };
+  if (cb === 'home_ai_draft_modal') {
+    const guidance = String(vals.guidance_block?.guidance_input?.value || '').trim();
+    if (guidance && findSecret(guidance)) return { guidance_block: '内容疑似包含密钥或凭据，已阻止生成' };
   }
   if (cb === 'home_quick_dispatch_modal') {
     const topic = String(vals.topic_block?.topic_input?.value || '').trim();
@@ -1478,7 +1469,9 @@ function validateHomeModalSubmission(payload) {
     if (findSecret(body)) return { body_block: '内容疑似包含密钥或凭据，已阻止交办' };
   }
   if (cb === 'home_settings_modal') {
+    const watchAllOpts = vals.watch_all_bots_block?.watch_all_bots_input?.selected_options || [];
     const checked = validateHomeSettingsInput({
+      watchAllBots: watchAllOpts.some((o) => o?.value === 'watch_all_bots'),
       watchBotsRaw: vals.watch_bots_block?.watch_bots_input?.value || '',
       snoozeMinutesRaw: vals.snooze_block?.snooze_input?.value || '',
       fyiPatternsRaw: vals.fyi_block?.fyi_input?.value || '',

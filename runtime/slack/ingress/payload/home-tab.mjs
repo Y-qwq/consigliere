@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { findSecret, buildTableBlock } from './owner-channel.mjs';
+import { findSecret, sendSlackDraft, buildTableBlock } from './owner-channel.mjs';
 import { localParts } from './items.mjs';
 
 const require = createRequire(import.meta.url);
@@ -98,6 +98,7 @@ export function readHomeConfig(configFile) {
   return {
     enabled: raw.enabled === true,
     pinReaction,
+    watchAllBots: raw.watchAllBots === true,
     watchBots,
     fyiPatterns: compilePatterns(rawFyiPatterns),
     rawFyiPatterns,
@@ -111,7 +112,7 @@ export function readHomeConfig(configFile) {
 }
 
 // Home 设置弹窗输入校验（单一定义源，供 Socket Mode 同步回显与原子保存共用）。
-export function validateHomeSettingsInput({ watchBotsRaw = '', snoozeMinutesRaw = '120', fyiPatternsRaw = '', pausedChannelsRaw = '', brainDirRaw = '', aiTriageNoteRaw = '' } = {}) {
+export function validateHomeSettingsInput({ watchAllBots = false, watchBotsRaw = '', snoozeMinutesRaw = '120', fyiPatternsRaw = '', pausedChannelsRaw = '', brainDirRaw = '', aiTriageNoteRaw = '' } = {}) {
   const errors = {};
   const splitList = (raw) => String(raw || '').split(/[\s,，]+/).map((s) => s.trim()).filter(Boolean);
   const watchBots = splitList(watchBotsRaw);
@@ -146,14 +147,14 @@ export function validateHomeSettingsInput({ watchBotsRaw = '', snoozeMinutesRaw 
   }
 
   if (Object.keys(errors).length) return { ok: false, errors };
-  return { ok: true, watchBots, snoozeMinutes, fyiPatterns, pausedChannels, brainDir, aiTriageNote };
+  return { ok: true, watchAllBots: Boolean(watchAllBots), watchBots, snoozeMinutes, fyiPatterns, pausedChannels, brainDir, aiTriageNote };
 }
 
 // 校验并原子保存 Home 设置弹窗提交的安全白名单字段（不碰 owner / multica / guard / secrets）。
 export function applyHomeSettings(configFile, input = {}) {
   const checked = validateHomeSettingsInput(input);
   if (!checked.ok) return checked;
-  const { watchBots, snoozeMinutes, fyiPatterns, pausedChannels, brainDir, aiTriageNote } = checked;
+  const { watchAllBots, watchBots, snoozeMinutes, fyiPatterns, pausedChannels, brainDir, aiTriageNote } = checked;
 
   let current = {};
   try {
@@ -164,6 +165,7 @@ export function applyHomeSettings(configFile, input = {}) {
   const nextHome = {
     ...prevHome,
     enabled: prevHome.enabled !== false,
+    watchAllBots,
     watchBots,
     snoozeMinutes,
     fyiPatterns,
@@ -753,6 +755,30 @@ function staticSelect(actionId, placeholder, options, initialValue = null) {
   return el;
 }
 
+// 从 AI CLI 文本输出中提取拟稿 JSON（{"draft":"..."}）。
+export function parseAiDraftJson(rawStdout) {
+  const text = String(rawStdout || '').trim();
+  if (!text) return null;
+  const fenced = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  const candidates = fenced.length ? fenced.map((m) => m[1].trim()).reverse() : [];
+  candidates.push(text);
+  for (const cand of candidates) {
+    try {
+      const parsed = JSON.parse(cand);
+      if (parsed && typeof parsed.draft === 'string' && parsed.draft.trim()) return parsed.draft.trim();
+    } catch {}
+    const start = cand.indexOf('{');
+    const end = cand.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        const parsed = JSON.parse(cand.slice(start, end + 1));
+        if (parsed && typeof parsed.draft === 'string' && parsed.draft.trim()) return parsed.draft.trim();
+      } catch {}
+    }
+  }
+  return null;
+}
+
 // 从 AI CLI 文本输出中提取最后一个合法 JSON 对象/数组（容忍前后提示语或代码块包裹）。
 export function parseAiTriageJson(rawStdout) {
   const text = String(rawStdout || '').trim();
@@ -927,7 +953,7 @@ function buildQuoteBlock(rawText, { maxLen = 150, ownerName = null, isMarkdown =
 }
 
 // —— 交互弹窗（Modal）构造器 ——
-export function buildQuickReplyModal({ targetKind, targetId, channel, threadTs, title = '快捷回复', recentMessages = [], userNames = new Map(), ownerId = null, ownerName = null }) {
+export function buildAiDraftModal({ targetKind, targetId, channel, threadTs, title = 'AI 起草回复', recentMessages = [], userNames = new Map(), ownerId = null, ownerName = null, replyToBotUserId = null }) {
   const namesWithOwner = new Map(userNames);
   if (ownerId && ownerName && !namesWithOwner.has(ownerId)) namesWithOwner.set(ownerId, ownerName);
 
@@ -957,33 +983,29 @@ export function buildQuickReplyModal({ targetKind, targetId, channel, threadTs, 
   }
   blocks.push({
     type: 'input',
-    block_id: 'reply_block',
-    label: { type: 'plain_text', text: '回复内容（将直接发回原 thread）', emoji: true },
+    block_id: 'guidance_block',
+    optional: true,
+    label: { type: 'plain_text', text: '你的方向或要点（可选，留空由 AI 按上下文自动拟稿）', emoji: true },
     element: {
       type: 'plain_text_input',
-      action_id: 'reply_input',
+      action_id: 'guidance_input',
       multiline: true,
-      placeholder: { type: 'plain_text', text: '例如：方案 A 可以，直接按这个推进吧' },
+      placeholder: { type: 'plain_text', text: '例如：同意按方案 A 合并，顺手补一下单测' },
     },
   });
   blocks.push({
-    type: 'input',
-    block_id: 'options_block',
-    optional: true,
-    label: { type: 'plain_text', text: '发送后动作', emoji: true },
-    element: {
-      type: 'checkboxes',
-      action_id: 'options_input',
-      initial_options: [{ text: { type: 'plain_text', text: '发送后自动消单 / 标记已处理', emoji: true }, value: 'auto_close' }],
-      options: [{ text: { type: 'plain_text', text: '发送后自动消单 / 标记已处理', emoji: true }, value: 'auto_close' }],
-    },
+    type: 'context',
+    elements: [{ type: 'mrkdwn', text: '草稿会直接写入原 thread 输入框（Slack 侧边栏「草稿」），你扫一眼按 Enter 即以本人身份发出，可正常唤醒所有 Bot。' }],
   });
   return {
     type: 'modal',
-    callback_id: 'home_quick_reply_modal',
-    private_metadata: JSON.stringify({ targetKind, targetId: String(targetId), channel, threadTs }),
-    title: { type: 'plain_text', text: String(title || '快捷回复').slice(0, 24), emoji: true },
-    submit: { type: 'plain_text', text: '发送回复', emoji: true },
+    callback_id: 'home_ai_draft_modal',
+    private_metadata: JSON.stringify({
+      targetKind, targetId: String(targetId), channel, threadTs,
+      ...(replyToBotUserId ? { replyToBotUserId } : {}),
+    }),
+    title: { type: 'plain_text', text: String(title || 'AI 起草回复').slice(0, 24), emoji: true },
+    submit: { type: 'plain_text', text: '生成草稿', emoji: true },
     close: { type: 'plain_text', text: '取消', emoji: true },
     blocks,
   };
@@ -1025,12 +1047,17 @@ export function buildQuickDispatchModal({ ownerName = 'Owner', assistantName = '
 
 export function buildSettingsModal({ rawConfig = {} } = {}) {
   const home = rawConfig.home && typeof rawConfig.home === 'object' ? rawConfig.home : {};
+  const watchAllBotsOn = home.watchAllBots === true;
   const watchBotsVal = Array.isArray(home.watchBots) ? home.watchBots.join(', ') : '';
   const snoozeVal = String(Number.isFinite(home.snoozeMinutes) && home.snoozeMinutes > 0 ? home.snoozeMinutes : DEFAULT_SNOOZE_MIN);
   const fyiVal = Array.isArray(home.fyiPatterns) ? home.fyiPatterns.join('\n') : '';
   const pausedVal = Array.isArray(rawConfig.pausedChannels) ? rawConfig.pausedChannels.join(', ') : '';
   const brainDirVal = typeof home.brainDir === 'string' ? home.brainDir : '';
   const aiNoteVal = typeof home.aiTriageNote === 'string' ? home.aiTriageNote : '';
+  const watchAllOpt = {
+    text: { type: 'plain_text', text: '自动静默入账所有外部 Bot 的 @提及（不再只限下方列表）', emoji: true },
+    value: 'watch_all_bots',
+  };
 
   return {
     type: 'modal',
@@ -1041,9 +1068,21 @@ export function buildSettingsModal({ rawConfig = {} } = {}) {
     blocks: [
       {
         type: 'input',
+        block_id: 'watch_all_bots_block',
+        optional: true,
+        label: { type: 'plain_text', text: 'Layer 0 全 Bot 静默监听', emoji: true },
+        element: {
+          type: 'checkboxes',
+          action_id: 'watch_all_bots_input',
+          options: [watchAllOpt],
+          ...(watchAllBotsOn ? { initial_options: [watchAllOpt] } : {}),
+        },
+      },
+      {
+        type: 'input',
         block_id: 'watch_bots_block',
         optional: true,
-        label: { type: 'plain_text', text: '静默入账的 Bot IDs（逗号分隔）', emoji: true },
+        label: { type: 'plain_text', text: '额外指定的 Bot IDs（逗号分隔，可选）', emoji: true },
         element: {
           type: 'plain_text_input',
           action_id: 'watch_bots_input',
@@ -1414,7 +1453,7 @@ export function buildHomeView({
           actionBtn('不执行', 'item_reject', item.id, 'danger'),
           staticSelect('item_more', '更多', [
             { text: '我自己来', value: `takeover:${item.id}` },
-            { text: '快捷回复原 thread', value: `quick_reply:${item.id}` },
+            { text: 'AI 起草回复', value: `ai_draft:${item.id}` },
           ]),
         ],
       });
@@ -1436,7 +1475,7 @@ export function buildHomeView({
         block_id: `home_item_${item.id}`,
         elements: [
           actionBtn('已办完', 'item_resolve', item.id, 'primary'),
-          actionBtn('快捷回复', 'item_quick_reply', item.id),
+          actionBtn('AI 起草', 'item_ai_draft', item.id),
           actionBtn('忽略', 'item_stop', item.id),
           staticSelect('item_more', '更多', [
             { text: `让 ${assistantName} 办`, value: `delegate:${item.id}` },
@@ -1479,7 +1518,7 @@ export function buildHomeView({
         block_id: `home_watch_${w.id}`,
         elements: [
           actionBtn(w.pinned ? '已看' : '已处理', 'watch_resolve', w.id, 'primary'),
-          actionBtn('快捷回复', 'watch_quick_reply', w.id),
+          actionBtn('AI 起草', 'watch_ai_draft', w.id),
           actionBtn('忽略', 'watch_archive', w.id),
           staticSelect('watch_more', '更多', moreOpts),
         ],
@@ -1538,7 +1577,7 @@ export function buildHomeView({
         card.push({
           type: 'actions',
           block_id: `home_wait_${w.id}`,
-          elements: [actionBtn('快捷回复', 'watch_quick_reply', w.id), actionBtn('归档', 'watch_archive', w.id)],
+          elements: [actionBtn('AI 起草', 'watch_ai_draft', w.id), actionBtn('归档', 'watch_archive', w.id)],
         });
         pushAll(card);
       }
@@ -1620,6 +1659,7 @@ export function createHomeController({
   ownerId,
   ownerName = 'Owner',
   assistantName = 'Assistant',
+  assistantBotUserId = null,
   baseDir = null,
   getRawConfig = () => ({}),
   getItemsStore,
@@ -1628,7 +1668,9 @@ export function createHomeController({
   getLedgerConfig,
   isPausedChannel = () => false,
   selfDmChannels = new Set(),
+  notifyOwner = null,
   runTriageCli = defaultRunTriageCli,
+  sendDraftImpl = sendSlackDraft,
   now = () => Date.now(),
   logger = globalThis.console,
 }) {
@@ -1826,7 +1868,7 @@ export function createHomeController({
     }
   }
 
-  async function openQuickReplyModal(triggerId, { targetKind, targetId, channel, threadTs, title }) {
+  async function openAiDraftModal(triggerId, { targetKind, targetId, channel, threadTs, title, replyToBotUserId = null }) {
     if (!enabled() || !triggerId) return { ok: false, error: 'UNAVAILABLE' };
     let recentMessages = [];
     if (userToken && channel && threadTs) {
@@ -1843,7 +1885,9 @@ export function createHomeController({
         if (lookups.length) await Promise.allSettled(lookups);
       }
     }
-    const view = buildQuickReplyModal({ targetKind, targetId, channel, threadTs, title, recentMessages, userNames, ownerId, ownerName });
+    const view = buildAiDraftModal({
+      targetKind, targetId, channel, threadTs, title, recentMessages, userNames, ownerId, ownerName, replyToBotUserId,
+    });
     try {
       const res = await apiJson(botToken, 'views.open', { trigger_id: triggerId, view });
       return res.ok ? { ok: true } : { ok: false, error: res.error || 'VIEWS_OPEN_FAILED' };
@@ -1852,18 +1896,118 @@ export function createHomeController({
     }
   }
 
-  async function sendQuickReply({ channel, threadTs, text }) {
-    const clean = String(text || '').trim();
-    if (!clean) return { ok: false, error: 'EMPTY_REPLY' };
-    if (findSecret(clean)) return { ok: false, error: 'SECRET_PATTERN' };
+  // 读取原 thread 上下文 → 调用只读 AI CLI 生成回复草稿 → 经官方 Slack MCP 写入原生客户端草稿框；
+  // 撞上同频道已有草稿占位（ATTACHED_DRAFT_EXISTS）时，把拟好文案与原 thread 链接回发主人私聊，零静默失败。
+  async function runAiDraft({ channel, threadTs, guidance = '', replyToBotUserId = null }) {
+    if (!enabled()) return { ok: false, error: 'UNAVAILABLE' };
+    if (!channel) return { ok: false, error: 'CHANNEL_REQUIRED' };
+    const cleanGuidance = String(guidance || '').trim();
+    if (cleanGuidance && findSecret(cleanGuidance)) return { ok: false, error: 'SECRET_PATTERN' };
     if (!userToken) return { ok: false, error: 'USER_TOKEN_MISSING' };
+
+    const homeCfg = getHomeConfig();
+    const ledgerCfg = getLedgerConfig();
+    triageStatus = 'AI 正在起草回复…';
+    await publishForUser(ownerId).catch(() => null);
+
     try {
-      const body = { channel, text: clean };
-      if (threadTs) body.thread_ts = threadTs;
-      const res = await apiJson(userToken, 'chat.postMessage', body);
-      return res.ok ? { ok: true, ts: res.ts } : { ok: false, error: res.error || 'SLACK_POST_FAILED' };
-    } catch {
-      return { ok: false, error: 'SLACK_POST_FAILED' };
+      const chName = await resolveChannelName(channel);
+      const permalink = await resolvePermalink(channel, threadTs);
+      let recent = [];
+      let detectedBotUser = replyToBotUserId || null;
+      if (threadTs) {
+        const rep = await apiForm(userToken, 'conversations.replies', { channel, ts: threadTs, limit: '20' }).catch(() => null);
+        if (rep?.ok && Array.isArray(rep.messages) && rep.messages.length) {
+          const slice = rep.messages.slice(-8);
+          const lookups = [];
+          const seen = new Set();
+          for (const m of slice) {
+            if (m.user && !seen.has(m.user) && !userNames.has(m.user)) { seen.add(m.user); lookups.push(resolveUserName(m.user)); }
+          }
+          if (lookups.length) await Promise.allSettled(lookups);
+          for (let i = slice.length - 1; i >= 0; i--) {
+            const m = slice[i];
+            if (m.user && m.user !== ownerId && (m.bot_id || m.subtype === 'bot_message')) {
+              detectedBotUser = m.user;
+              break;
+            }
+          }
+          recent = slice.map((m) => {
+            const isBot = Boolean(m.bot_id || m.subtype === 'bot_message');
+            const who = m.user === ownerId && !isBot ? ownerName : (userNames.get(m.user) || (isBot ? 'Bot' : '同事'));
+            const txt = cleanPreviewText(m.text || '', { userNames, ownerId, ownerName, maxLen: 400 });
+            return `${who}: ${txt || '（附件/无纯文本）'}`;
+          });
+        }
+      }
+
+      const prefLine = homeCfg.aiTriageNote ? `长期偏好：${homeCfg.aiTriageNote}` : '';
+      const botHint = detectedBotUser
+        ? `当前对象是 Slack Bot（用户 ID: ${detectedBotUser}），请在回复开头自然加上 <@${detectedBotUser}> 以便主人按 Enter 发出时准确唤醒它。`
+        : '';
+      const guidanceLine = cleanGuidance
+        ? `主人给出的回复意图/要点（请严格按此意思组织）：${cleanGuidance}`
+        : '主人未给额外提示，请结合最新上下文直接拟一条简洁、得体、可确认或推进的回复。';
+      const prompt = [
+        `请以 ${ownerName} 本人的口吻，帮他在 Slack thread（频道：${chName || channel}）里起草一条直接可发送的回复草稿。`,
+        guidanceLine,
+        botHint,
+        prefLine,
+        '要求：1）简洁自然、直接切中重点，不要套话，不要自称 AI 或加任何助理签名；2）保持与上下文一致的语言（中文 thread 用中文，英文 thread 用英文）；3）绝不包含密钥或凭据。',
+        '严格只输出合法 JSON 对象：{"draft":"..."}，不要输出任何额外解释。',
+        '',
+        '最近上下文：',
+        ...(recent.length ? recent : ['（暂无更多上下文）']),
+      ].filter(Boolean).join('\n');
+
+      const aiRes = await runTriageCli(homeCfg.aiTriageCli, homeCfg.aiTriageArgs, prompt, 60000);
+      const draft = aiRes?.code === 0 ? parseAiDraftJson(aiRes.stdout) : null;
+      if (!draft) {
+        const reason = aiRes?.timedOut ? 'TIMEOUT' : 'DRAFT_PARSE_FAILED';
+        triageStatus = `AI 起草失败（${aiRes?.timedOut ? '超时' : '解析失败'}）`;
+        await publishForUser(ownerId).catch(() => null);
+        return { ok: false, error: reason };
+      }
+      if (findSecret(draft)) {
+        triageStatus = 'AI 草稿命中敏感内容，已拦截';
+        await publishForUser(ownerId).catch(() => null);
+        return { ok: false, error: 'SECRET_PATTERN' };
+      }
+
+      const targetThreadTs = channel.startsWith('D') ? null : threadTs;
+      const sent = await sendDraftImpl({ fetch, userToken, channel, threadTs: targetThreadTs, message: draft });
+      const tsLabel = formatShortTime(now(), ledgerCfg.workHours.timezone);
+      const linkMd = permalink ? `[打开原 thread](${permalink})` : (sent.channel_link ? `[打开频道](${sent.channel_link})` : (chName || channel));
+
+      if (sent.ok) {
+        triageStatus = `AI ${tsLabel} 草稿已写入 ${chName || channel}（去「草稿」按 Enter 发送）`;
+        await publishForUser(ownerId).catch(() => null);
+        if (typeof notifyOwner === 'function') {
+          await notifyOwner(`✏️ **AI 草稿已写入**（${chName || channel} · ${linkMd}）\n\n> ${draft.replace(/\n/g, '\n> ')}\n\n去 Slack 侧边栏「草稿」或点原 thread 按 Enter 即可发出。`).catch(() => null);
+        }
+        return { ok: true, draft, channel, thread_ts: targetThreadTs, channel_link: sent.channel_link || null };
+      }
+
+      if (sent.error === 'ATTACHED_DRAFT_EXISTS') {
+        triageStatus = `AI ${tsLabel} 草稿已发私聊（${chName || channel} 已有旧草稿占位）`;
+        await publishForUser(ownerId).catch(() => null);
+        if (typeof notifyOwner === 'function') {
+          await notifyOwner(`📝 **AI 草稿已拟好**（${chName || channel} 已有旧草稿占位，Slack 不允许 API 覆盖）\n\n**直达**：${linkMd}\n\n\`\`\`\n${draft}\n\`\`\`\n\n可直接复制粘贴，或清掉该频道旧草稿后再试。`).catch(() => null);
+        }
+        return { ok: false, error: 'ATTACHED_DRAFT_EXISTS', draft, channel, thread_ts: targetThreadTs };
+      }
+
+      triageStatus = `AI 草稿写入失败（${sent.error}），文案已发私聊`;
+      await publishForUser(ownerId).catch(() => null);
+      if (typeof notifyOwner === 'function') {
+        await notifyOwner(`⚠️ **AI 草稿写入 Slack 失败（${sent.error}）**，已为你保留文案（${linkMd}）：\n\n\`\`\`\n${draft}\n\`\`\``).catch(() => null);
+      }
+      return { ok: false, error: sent.error, draft };
+    } catch (err) {
+      logger.error('[bridge] AI draft error:', err?.message || 'AI_DRAFT_FAILED');
+      triageStatus = 'AI 起草出错，请稍后重试';
+      await publishForUser(ownerId).catch(() => null);
+      return { ok: false, error: 'AI_DRAFT_FAILED' };
     }
   }
 
@@ -1957,8 +2101,8 @@ export function createHomeController({
       }
 
       // 2. 用 Slack Real-Time Search API（assistant.search.context，细粒度 search:read.public/private）
-      // 补扫近 24h 内 watchBots 提及主人的频道消息，显式排除私聊与自 DM。
-      if (homeCfg.watchBots.length) {
+      // 补扫近 24h 内 watchBots（或开启 watchAllBots 时的所有外部 Bot）提及主人的频道消息，显式排除私聊与自 DM。
+      if (homeCfg.watchAllBots || homeCfg.watchBots.length) {
         const res = await apiJson(userToken, 'assistant.search.context', {
           query: `<@${ownerId}>`,
           channel_types: ['public_channel', 'private_channel'],
@@ -1975,7 +2119,9 @@ export function createHomeController({
           if (!ch || !ts || Number(ts) < cutoffSec) continue;
           if (isPausedChannel(ch) || selfDmChannels.has(ch) || ch.startsWith('D')) continue;
           const sender = m.author_user_id || null;
-          if (!sender || !homeCfg.watchBots.includes(sender)) continue;
+          if (!sender || sender === ownerId || sender === assistantBotUserId || sender === 'USLACKBOT') continue;
+          const isTrackedBot = homeCfg.watchBots.includes(sender) || (homeCfg.watchAllBots && m.is_author_bot === true);
+          if (!isTrackedBot) continue;
           if (m.channel_name && !channelNames.has(ch)) channelNames.set(ch, `#${m.channel_name}`);
           if (m.author_name && !userNames.has(sender)) userNames.set(sender, m.author_name);
           if (m.permalink && !permalinks.has(`${ch}:${ts}`)) permalinks.set(`${ch}:${ts}`, m.permalink);
@@ -2138,7 +2284,7 @@ export function createHomeController({
 
   return {
     enabled, setFilter, publishForUser, scheduleRefresh, scanTick, syncFallback, runAiTriage, handleAppHomeOpened, stop,
-    openQuickReplyModal, sendQuickReply, openQuickDispatchModal, openSettingsModal,
+    openAiDraftModal, runAiDraft, openQuickDispatchModal, openSettingsModal,
     resolveChannelName, resolveUserName, resolvePermalink,
   };
 }

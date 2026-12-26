@@ -1454,3 +1454,120 @@ export function createOwnerChannel({ fetch, botToken, userToken, ownerId, ownerN
     tell, alert: (text) => post(`⚠️ **故障**｜${text}`),
   };
 }
+
+export const SLACK_MCP_ENDPOINT = 'https://mcp.slack.com/mcp';
+
+async function parseMcpPayload(res) {
+  const ct = String(res.headers?.get?.('content-type') || '').toLowerCase();
+  const raw = await res.text();
+  if (!raw.trim()) return null;
+  if (ct.includes('text/event-stream')) {
+    const lines = raw.split(/\r?\n/);
+    let last = null;
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const body = line.slice(5).trim();
+      if (!body || body === '[DONE]') continue;
+      try { last = JSON.parse(body); } catch {}
+    }
+    return last;
+  }
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+function normalizeDraftError(rawText) {
+  const s = String(rawText || '');
+  if (/attached_draft_exists/i.test(s)) return 'ATTACHED_DRAFT_EXISTS';
+  if (/not_in_channel/i.test(s)) return 'NOT_IN_CHANNEL';
+  if (/channel_not_found/i.test(s)) return 'CHANNEL_NOT_FOUND';
+  if (/missing_scope/i.test(s)) return 'MISSING_SCOPE';
+  if (/unauthorized|invalid_auth|token_revoked|not_authed/i.test(s)) return 'MCP_UNAUTHORIZED';
+  return 'DRAFT_FAILED';
+}
+
+// 经 Slack 官方 MCP（https://mcp.slack.com/mcp）写入原生客户端草稿（slack_send_message_draft）。
+// 直接复用现有 SLACK_USER_TOKEN（xoxp），零额外依赖；撞上同频道旧草稿占位时返回规范化错误码 ATTACHED_DRAFT_EXISTS。
+export async function sendSlackDraft({
+  fetch = globalThis.fetch,
+  userToken,
+  channel,
+  threadTs = null,
+  message,
+  endpoint = SLACK_MCP_ENDPOINT,
+} = {}) {
+  const clean = String(message || '').trim();
+  if (!clean) return { ok: false, error: 'EMPTY_DRAFT' };
+  if (!channel) return { ok: false, error: 'CHANNEL_REQUIRED' };
+  const secretRule = findSecret(clean);
+  if (secretRule) return { ok: false, error: 'SECRET_PATTERN', rule: secretRule };
+  if (!userToken) return { ok: false, error: 'USER_TOKEN_MISSING' };
+
+  const baseHeaders = {
+    Authorization: `Bearer ${userToken}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+  };
+  try {
+    const initRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: baseHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'slack-draft-client', version: '1.0.0' },
+        },
+      }),
+    });
+    if (!initRes.ok) {
+      return { ok: false, error: initRes.status === 401 || initRes.status === 403 ? 'MCP_UNAUTHORIZED' : `MCP_INIT_HTTP_${initRes.status}` };
+    }
+    const sid = initRes.headers?.get?.('mcp-session-id') || null;
+    const callHeaders = sid ? { ...baseHeaders, 'mcp-session-id': sid } : baseHeaders;
+    const args = { channel_id: channel, message: clean };
+    if (threadTs) args.thread_ts = threadTs;
+    const callRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: callHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'slack_send_message_draft', arguments: args },
+      }),
+    });
+    if (!callRes.ok) {
+      return { ok: false, error: callRes.status === 401 || callRes.status === 403 ? 'MCP_UNAUTHORIZED' : `MCP_CALL_HTTP_${callRes.status}` };
+    }
+    const rpc = await parseMcpPayload(callRes);
+    if (!rpc) return { ok: false, error: 'MCP_INVALID_RESPONSE' };
+    if (rpc.error) return { ok: false, error: normalizeDraftError(rpc.error.message || JSON.stringify(rpc.error)) };
+    const result = rpc.result || {};
+    const textContent = Array.isArray(result.content)
+      ? result.content.filter((c) => c && typeof c.text === 'string').map((c) => c.text).join('\n').trim()
+      : '';
+    let parsed = null;
+    if (textContent) {
+      try { parsed = JSON.parse(textContent); } catch {}
+    }
+    if (result.isError === true
+      || parsed?.ok === false
+      || typeof parsed?.error === 'string'
+      || /\b(attached_draft_exists|not_in_channel|channel_not_found|failed_to_create_draft|missing_scope)\b/i.test(textContent)) {
+      return { ok: false, error: normalizeDraftError(parsed?.error || textContent) };
+    }
+    const linkMatch = textContent.match(/https:\/\/app\.slack\.com\/client\/[^\s"'<>]+/);
+    const channelLink = (typeof parsed?.channel_link === 'string' && parsed.channel_link) || (linkMatch ? linkMatch[0] : null);
+    return {
+      ok: true,
+      channel,
+      ...(threadTs ? { thread_ts: threadTs } : {}),
+      ...(channelLink ? { channel_link: channelLink } : {}),
+    };
+  } catch {
+    return { ok: false, error: 'MCP_REQUEST_FAILED' };
+  }
+}

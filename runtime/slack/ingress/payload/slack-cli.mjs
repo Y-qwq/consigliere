@@ -3,7 +3,7 @@ import path from 'path';
 import zlib from 'zlib';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { openItems, readLedgerConfig, readOwnerConfig, addWorkMinutes } from './items.mjs';
-import { createOwnerChannel, findSecret, buildPlanBlock, buildContainerBlocks, buildLinkButtonsBlock, buildTableBlock, buildContextBlock, buildRichTextBlock, OWNER_CHANNEL, MARKDOWN_LIMIT, TOP_LEVEL_INLINE_LIMIT, TOP_LEVEL_INLINE_MAX_LINES, isLongForTopLevel } from './owner-channel.mjs';
+import { createOwnerChannel, findSecret, sendSlackDraft, buildPlanBlock, buildContainerBlocks, buildLinkButtonsBlock, buildTableBlock, buildContextBlock, buildRichTextBlock, OWNER_CHANNEL, MARKDOWN_LIMIT, TOP_LEVEL_INLINE_LIMIT, TOP_LEVEL_INLINE_MAX_LINES, isLongForTopLevel } from './owner-channel.mjs';
 
 const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -35,6 +35,10 @@ const USAGE = `Usage: node slack-cli.mjs <command>
   tell-owner --topic <topic> [--summary <short summary>] [--body-stdin | --body-file <path>] [--rich-text] [--table-file <json>] [--container-file <json>] [--buttons-file <json>] [--context <text>] [text...]
                                      tell the owner something not tied to an item, in the bot's DM (routine reports, rule changes).
                                      bodies over 300 chars or 5 lines require --summary (posts summary at top level and full text in thread)
+  draft <channel> <thread_ts|-> ([text...] | --body-stdin | --body-file <path>)
+                                     write a native Slack client draft via official Slack MCP (slack_send_message_draft) for the owner to review and send as a human
+  draft-item <item-id> ([text...] | --body-stdin | --body-file <path>)
+                                     write a native Slack client draft into the thread of a ledger item
   react|unreact <channel> <timestamp> <name>`;
 
 function readPlanFile(filePath) {
@@ -1453,6 +1457,81 @@ export async function runCli(argv, { baseDir = BASE_DIR, env = process.env, fetc
     });
     if (!res.ok) return { code: 1, output: { ok: false, error: botRefused(res.error) || 'SLACK_UPDATE_FAILED', as: 'bot' } };
     return { code: 0, output: { ok: true, ts: res.ts || ts, channel: res.channel || channel, as: 'bot', ...(richText ? { rich_text: true } : {}), ...(planData ? { plan: true } : {}), ...(tableData ? { table: true } : {}), ...(containerData ? { container: true } : {}), ...(buttonsData ? { buttons: true } : {}), ...(contextData ? { context: true } : {}) } };
+  }
+
+  if (action === 'draft' || action === 'draft-item') {
+    let channel = null, targetThread = null, itemId = null, rest = [];
+    if (action === 'draft') {
+      const [ch, threadTs, ...tail] = args;
+      if (!ch || !threadTs) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+      channel = ch;
+      targetThread = threadTs !== '-' && threadTs !== 'null' ? threadTs : null;
+      rest = tail;
+    } else {
+      const [idArg, ...tail] = args;
+      if (!idArg) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+      itemId = idArg;
+      rest = tail;
+    }
+    let bodyStdin = false, bodyFile = null;
+    const textParts = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--body-stdin') bodyStdin = true;
+      else if (rest[i] === '--body-file') {
+        if (rest[i + 1] === undefined) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+        bodyFile = rest[++i];
+      } else textParts.push(rest[i]);
+    }
+    const bodyInput = resolveBodyInput(textParts, { bodyStdin, bodyFile }, stdin);
+    if (bodyInput.error) return { code: 1, ...(bodyInput.usage ? { usage: true } : {}), output: { ok: false, error: bodyInput.error, ...(bodyInput.path ? { path: bodyInput.path } : {}) } };
+    const cleanBody = stripSignature(bodyInput.text, OWNER);
+    if (!cleanBody) return { code: 1, usage: true, output: { ok: false, error: 'USAGE' } };
+    const secretRule = findSecret(cleanBody);
+    if (secretRule) return { code: 2, output: { ok: false, error: 'SECRET_PATTERN', rule: secretRule } };
+
+    let resolvedItemId = null;
+    if (action === 'draft-item') {
+      let store;
+      try {
+        store = openItems(path.join(baseDir, 'items.sqlite'), { now });
+      } catch {
+        return { code: 1, output: { ok: false, error: 'LEDGER_UNAVAILABLE' } };
+      }
+      try {
+        const item = store.get(itemId);
+        if (!item) return { code: 1, output: { ok: false, error: 'ITEM_NOT_FOUND' } };
+        resolvedItemId = item.id;
+        channel = item.channel;
+        targetThread = item.channel.startsWith('D') && item.thread_ts === item.message_ts ? null : item.thread_ts;
+      } finally {
+        store.closeDb();
+      }
+    }
+    if (OWNER.selfDmChannel && channel === OWNER.selfDmChannel) return { code: 1, output: { ok: false, error: 'SELF_DM_FORBIDDEN' } };
+    const res = await sendSlackDraft({ fetch: fetchImpl, userToken: TOKEN, channel, threadTs: targetThread, message: cleanBody });
+    if (!res.ok) {
+      return {
+        code: res.error === 'SECRET_PATTERN' ? 2 : 1,
+        output: {
+          ok: false,
+          error: res.error,
+          channel,
+          ...(targetThread ? { thread_ts: targetThread } : {}),
+          ...(resolvedItemId != null ? { item_id: resolvedItemId } : {}),
+          ...(res.error === 'ATTACHED_DRAFT_EXISTS' ? { draft_text: cleanBody } : {}),
+        },
+      };
+    }
+    return {
+      code: 0,
+      output: {
+        ok: true,
+        channel,
+        ...(targetThread ? { thread_ts: targetThread } : {}),
+        ...(resolvedItemId != null ? { item_id: resolvedItemId } : {}),
+        ...(res.channel_link ? { channel_link: res.channel_link } : {}),
+      },
+    };
   }
 
   if (action === 'react' || action === 'unreact') {

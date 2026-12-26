@@ -14,7 +14,7 @@
 | `item-cli.mjs` | 事项读写 CLI：供 Siri 设定结局、追问、批准、结单、核销与生成简报，自动联动 `:eyes:` 与主楼状态卡 |
 | `slack-cli.mjs` | 出口安全闸门 CLI：按事项编号读/回/加表情、频道/私聊身份路由、AI 双签名、密钥拦截、图片魔数校验、`tell-owner` |
 | `owner-channel.mjs` | 主人控制面（Slack Bot DM）渲染与发送：主楼可变状态卡、交互按钮块、只增不改 thread、脱敏与分段 |
-| `home-tab.mjs` | Slack App Home 工作台与活 Thread 追踪（轨道 2）：按 `user_id` 存 `thread_watches`、合并展示助理账本与团队 Bot / `:pushpin:` 追踪、快捷回复/交办/设置弹窗、Brain 活跃现场与按需 AI 整理 |
+| `home-tab.mjs` | Slack App Home 工作台与活 Thread 追踪（轨道 2）：按 `user_id` 存 `thread_watches`、合并展示助理账本与外部 Bot / `:pushpin:` 追踪、AI 起草原生 Slack 草稿、Brain 活跃现场与按需 AI 整理 |
 | `guard.mjs` / `guard-cli.mjs` | 规则自修改守卫：GitOps 准入、受保护段落审批流、每小时防漂移检测与自动恢复 |
 | `items.sqlite` | 运行时账本文件（首次运行自动创建，权限 `600`，不入库） |
 
@@ -82,7 +82,8 @@
 |---|---|---|
 | `enabled` | `false` | 启用后把轨道 1（助理账本未结项）与轨道 2（`thread_watches` 活 Thread）合并渲染到主人专属的 App Home；非主人打开仅显示隐私占位卡 |
 | `pinReaction` | `"pushpin"` | 手动钉住整个 thread 的 emoji（禁止设为 `"eyes"` 防与助理委托冲突）；取消该表情自动归档 |
-| `watchBots` | `[]` | 静默入 Home 待办的外部 Bot ID 列表（`U…`/`B…`）；不唤醒 Multica、不发 Bot DM 卡片 |
+| `watchAllBots` | `false` | 设为 `true` 时，Layer 0 自动把除助理自身与 `USLACKBOT` 外的所有外部 Bot `@主人` 频道消息静默收入 `thread_watches`（不唤醒 Multica、不发 Bot DM 卡片） |
+| `watchBots` | `[]` | 额外指定的静默入 Home 待办外部 Bot ID 列表（`U…`/`B…`）；不唤醒 Multica、不发 Bot DM 卡片 |
 | `fyiPatterns` | `[]` | 额外纯通知正则（如 `\\bFYI\\b`），命中后归入底部近 24h FYI 抽查区并支持一键捞回 |
 | `fallbackPollMinutes` | `15` | 用 `SLACK_USER_TOKEN` 补扫活跃追踪 thread 最新楼层与遗漏 `watchBots` 提及的周期（分钟） |
 | `snoozeMinutes` | `120` | Home 页「稍后再看」的默认延后时长（分钟），到期自动恢复到待处理 |
@@ -150,7 +151,14 @@ node item-cli.mjs close <id> [--evidence <text>] [--notify]
 node item-cli.mjs resolve <id> --evidence <text> [--quiet]
 node item-cli.mjs stop <id> [--note <text>]
 node item-cli.mjs brief [--since <ISO>]
+node item-cli.mjs agenda [--include-fyi]
+node item-cli.mjs watch-done <watch-id>
+node item-cli.mjs watch-ignore <watch-id>
+node item-cli.mjs watch-snooze <watch-id> [--minutes <n>]
 ```
+
+- `agenda` 一次性合并返回轨道 1（人类待办与跟进）与轨道 2（外部 Bot / `:pushpin:` 活跃追踪），供助理作为 Chief of Staff 做统一议程汇总与批处理；`watch-done` / `watch-ignore` / `watch-snooze` 对应轨道 2 条目的结单、忽略与延后。
+- `slack-cli.mjs` 另提供 `draft <channel> <thread_ts|->` 与 `draft-item <item-id>`：直接复用 `SLACK_USER_TOKEN` 经官方 Slack MCP（`https://mcp.slack.com/mcp` → `slack_send_message_draft`）往原 thread 输入框写入原生草稿，由主人按 Enter 以纯人类身份发出（天然绕过外部 Bot 的 `BotID` 过滤）；遇到同频道旧草稿占位时返回 `ATTACHED_DRAFT_EXISTS` 与 `draft_text` 便于降级展示。
 
 命令输出单行 JSON（变更类命令附带 `still_open` 列出同对话/同批其它未结事项）；失败时 `ok: false`、带错误码、退出码 `1`。
 

@@ -3,7 +3,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { openItems, readLedgerConfig, addWorkMinutes, OUTCOMES } from './items.mjs';
+import { openItems, readLedgerConfig, readOwnerConfig, addWorkMinutes, OUTCOMES } from './items.mjs';
+import { openThreadWatches, readHomeConfig, cleanPreviewText } from './home-tab.mjs';
 import { runCli } from './slack-cli.mjs';
 
 const BASE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -21,9 +22,13 @@ const USAGE = `Usage: node item-cli.mjs <command>
   close <id> [--evidence <text> | --evidence-stdin] [--notify]
   resolve <id> (--evidence <text> | --evidence-stdin) [--quiet]
   stop <id> [--note <text> | --note-stdin]
-  brief [--since <ISO time>]`;
+  brief [--since <ISO time>]
+  agenda [--include-fyi]
+  watch-done <watch-id>
+  watch-ignore <watch-id>
+  watch-snooze <watch-id> [--minutes <n>]`;
 
-const BOOL_FLAGS = new Set(['open', 'notify', 'quiet', 'summary-stdin', 'evidence-stdin', 'note-stdin', 'question-stdin']);
+const BOOL_FLAGS = new Set(['open', 'notify', 'quiet', 'summary-stdin', 'evidence-stdin', 'note-stdin', 'question-stdin', 'include-fyi']);
 
 function parse(argv) {
   const positional = [], flags = {};
@@ -68,11 +73,39 @@ function timeFlag(value, name) {
 
 // 时间字段给 bot 看时写成带 +08:00 的本地时间；账本里保存的仍是毫秒。
 const TIME_FIELDS = ['arrived_at', 'woken_at', 'lookback_at', 'remind_at', 'approved_at', 'closed_at'];
+const WATCH_TIME_FIELDS = ['created_at', 'updated_at', 'resolved_at', 'snooze_until'];
 const iso = (ms) => new Date(ms + 8 * 3600000).toISOString().replace(/\.\d{3}Z$/, '+08:00');
 function view(item) {
   if (!item) return item;
   const out = { ...item };
   for (const field of TIME_FIELDS) if (out[field] != null) out[field] = iso(out[field]);
+  return out;
+}
+
+function viewWatch(w, ownerConfig) {
+  if (!w) return w;
+  let links = [];
+  try {
+    const parsed = w.links_json ? JSON.parse(w.links_json) : [];
+    if (Array.isArray(parsed)) links = parsed;
+  } catch {}
+  const out = {
+    id: w.id,
+    channel: w.channel,
+    thread_ts: w.thread_ts,
+    pinned: Boolean(w.pinned),
+    source: w.source,
+    status: w.status,
+    title: w.ai_title || w.title || null,
+    summary: w.ai_summary || cleanPreviewText(w.latest_text || '', { ownerId: ownerConfig.userId, ownerName: ownerConfig.name, maxLen: 180 }) || null,
+    priority: w.ai_priority || 'normal',
+    reason: w.ai_reason || null,
+    latest_ts: w.latest_ts,
+    latest_user: w.latest_user,
+    latest_is_bot: Boolean(w.latest_is_bot),
+    links,
+  };
+  for (const field of WATCH_TIME_FIELDS) if (w[field] != null) out[field] = iso(w[field]);
   return out;
 }
 
@@ -152,6 +185,66 @@ export function runItemCli(argv, { baseDir = BASE_DIR, now = () => Date.now(), s
         return { ok: true, since: iso(since), until: iso(now()),
           open: brief.open.map(view), auto_done: brief.autoDone.map(view), resolved: brief.resolved.map(view), fyi: brief.fyi.map(view),
           owner_replied: brief.ownerReplied, approved: brief.approved.map(view) };
+      }
+      case 'agenda': {
+        // Chief of Staff 统一议程视图：合并轨道 1（人类账本事项）与轨道 2（全 Bot / Pin 活 thread 追踪）。
+        const cfgPath = path.join(baseDir, 'config.json');
+        const ownerCfg = readOwnerConfig(cfgPath);
+        const openItemsList = store.list({ open: true });
+        const approval = openItemsList.filter((i) => i.status === 'awaiting_approval').map(view);
+        const manual = openItemsList.filter((i) => i.status === 'awaiting_owner').map(view);
+        const inProgress = openItemsList.filter((i) => !['awaiting_approval', 'awaiting_owner'].includes(i.status)).map(view);
+        const wStore = openThreadWatches(path.join(baseDir, 'items.sqlite'), { now });
+        try {
+          const allWatches = ownerCfg.userId ? wStore.listForUser(ownerCfg.userId) : [];
+          const needsReply = allWatches.filter((w) => w.status === 'needs_reply').map((w) => viewWatch(w, ownerCfg));
+          const waitingOrSnoozed = allWatches.filter((w) => w.status === 'waiting' || w.status === 'snoozed').map((w) => viewWatch(w, ownerCfg));
+          const fyiRecent = flags['include-fyi'] === true
+            ? allWatches.filter((w) => w.status === 'fyi').map((w) => viewWatch(w, ownerCfg))
+            : [];
+          return {
+            ok: true,
+            generated_at: iso(now()),
+            counts: {
+              total_action_needed: approval.length + manual.length + needsReply.length,
+              approval: approval.length,
+              manual: manual.length,
+              bot_or_pin: needsReply.length,
+              in_progress: inProgress.length,
+              waiting_or_snoozed: waitingOrSnoozed.length,
+            },
+            owner_actions: [...approval, ...manual],
+            bot_and_pin_watches: needsReply,
+            in_progress: inProgress,
+            waiting_or_snoozed: waitingOrSnoozed,
+            ...(flags['include-fyi'] === true ? { fyi_recent: fyiRecent } : {}),
+          };
+        } finally {
+          wStore.closeDb();
+        }
+      }
+      case 'watch-done':
+      case 'watch-ignore':
+      case 'watch-snooze': {
+        if (!id) throw fail('USAGE');
+        const cfgPath = path.join(baseDir, 'config.json');
+        const ownerCfg = readOwnerConfig(cfgPath);
+        const homeCfg = readHomeConfig(cfgPath);
+        const wStore = openThreadWatches(path.join(baseDir, 'items.sqlite'), { now });
+        try {
+          const existing = wStore.get(id);
+          if (!existing || (ownerCfg.userId && existing.user_id !== ownerCfg.userId)) throw fail('WATCH_NOT_FOUND');
+          let updated = null;
+          if (command === 'watch-done') updated = wStore.resolve(existing.id);
+          else if (command === 'watch-ignore') updated = wStore.archive(existing.id);
+          else {
+            const mins = flags.minutes ? minutesFlag(flags.minutes, 'MINUTES') : homeCfg.snoozeMinutes;
+            updated = wStore.snooze(existing.id, now() + mins * 60000);
+          }
+          return { ok: true, watch: viewWatch(updated, ownerCfg) };
+        } finally {
+          wStore.closeDb();
+        }
       }
       default:
         throw fail('USAGE');

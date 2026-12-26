@@ -13,6 +13,7 @@ const {
   readSystemHealth,
   readRecentFeishuMeetings,
   parseAiTriageJson,
+  parseAiDraftJson,
   extractThreadLinks,
   extractTicketHint,
   cleanPreviewText,
@@ -25,6 +26,9 @@ const {
 } = await import(pathToFileURL(path.join(payloadDir, 'home-tab.mjs')));
 const { openItems } = await import(pathToFileURL(path.join(payloadDir, 'items.mjs')));
 const { createBridge } = await import(pathToFileURL(path.join(payloadDir, 'bridge.mjs')));
+const { sendSlackDraft } = await import(pathToFileURL(path.join(payloadDir, 'owner-channel.mjs')));
+const { runCli: runSlackCli } = await import(pathToFileURL(path.join(payloadDir, 'slack-cli.mjs')));
+const { runItemCli } = await import(pathToFileURL(path.join(payloadDir, 'item-cli.mjs')));
 
 const OWNER = 'UFAKEOWNER1';
 const OTHER = 'UFAKEOTHER2';
@@ -531,7 +535,7 @@ test('Home v2 数据加载与渲染: Brain 现场、健康灯、飞书会议、�
   assert.ok(JSON.stringify(brainView).includes('重点现场 A'));
 });
 
-test('applyHomeSettings & bridge Modal 集成: 快捷回复、快捷交办、设置保存与凭据拦截', async (t) => {
+test('applyHomeSettings & bridge Modal 集成: AI 起草弹窗、快捷交办、设置保存与凭据拦截', async (t) => {
   const dir = tempDir(t);
   const baseDir = path.join(dir, 'slack-bridge');
   fs.mkdirSync(baseDir);
@@ -539,7 +543,7 @@ test('applyHomeSettings & bridge Modal 集成: 快捷回复、快捷交办、设
   fs.writeFileSync(cfgPath, JSON.stringify({
     owner: { name: 'Owner', userId: OWNER, selfDmChannel: SELF_DM, assistant: { name: 'Assistant', botUserId: ASST_BOT } },
     ledger: { entries: ['mention', 'eyes', 'self'], ownerChannel: 'slack_bot', trustedBots: [] },
-    home: { enabled: true, pinReaction: 'pushpin', watchBots: [TEAM_BOT], fyiPatterns: ['\\bFYI\\b'], fallbackPollMinutes: 15, snoozeMinutes: 120 },
+    home: { enabled: true, pinReaction: 'pushpin', watchAllBots: true, watchBots: [TEAM_BOT], fyiPatterns: ['\\bFYI\\b'], fallbackPollMinutes: 15, snoozeMinutes: 120 },
     multica: { cli: '/fake/multica', profile: 'fake', workspaceId: 'fake-workspace', agentId: '0fa4e000-0000-4000-8000-00000000a11c', agentName: 'Assistant' },
   }));
   fs.writeFileSync(path.join(baseDir, 'secrets.json'), JSON.stringify({
@@ -555,8 +559,8 @@ test('applyHomeSettings & bridge Modal 集成: 快捷回复、快捷交办、设
 
   let clock = Date.UTC(2026, 11, 26, 3, 0);
   const openedModals = [];
-  const postedMessages = [];
   const multicaCreated = [];
+  const OTHER_BOT = 'UFAKEOTHERB';
 
   const mockFetch = async (url, init = {}) => {
     const method = url.replace('https://slack.com/api/', '').split('?')[0];
@@ -565,7 +569,6 @@ test('applyHomeSettings & bridge Modal 集成: 快捷回复、快捷交办、设
     const ok = (data) => ({ ok: true, json: async () => ({ ok: true, ...data }) });
     if (method === 'views.open') { openedModals.push(jsonBody); return ok({}); }
     if (method === 'chat.postMessage') {
-      postedMessages.push(jsonBody);
       return ok({ channel: jsonBody.channel, ts: `${Math.floor(clock / 1000)}.500` });
     }
     if (method === 'conversations.open') return ok({ channel: { id: 'DFAKEBOTDM1' } });
@@ -592,53 +595,49 @@ test('applyHomeSettings & bridge Modal 集成: 快捷回复、快捷交办、设
   t.after(async () => { await bridge.stop(); });
   const emit = (payload, type = 'interactive') => bridge.handleSocketMessage(JSON.stringify({ envelope_id: `env-${clock++}`, type, payload }), fakeWs);
 
-  // 先入一条 Team bot 待回消息
+  // 1b. 开启 watchAllBots 后：任意外部 Bot（即使不在 watchBots 列表）@主人也静默入账；助理自身与 USLACKBOT 不入账
   await emit({
     event_id: 'ev-m1',
     event: { type: 'message', channel: CH_DEV, ts: '800.2', thread_ts: '800.1', user: TEAM_BOT, bot_id: 'B1', text: `<@${OWNER}> 请确认方案` },
   }, 'events_api');
+  await emit({
+    event_id: 'ev-m2',
+    event: { type: 'message', channel: CH_OPS, ts: '810.1', user: OTHER_BOT, bot_id: 'B2', text: `<@${OWNER}> 线上告警请确认` },
+  }, 'events_api');
+  await emit({
+    event_id: 'ev-m3',
+    event: { type: 'message', channel: CH_OPS, ts: '820.1', user: 'USLACKBOT', bot_id: 'BSLK', text: `<@${OWNER}> reminder` },
+  }, 'events_api');
+
   const wDb = openThreadWatches(path.join(baseDir, 'items.sqlite'));
   const wId = wDb.getByThread(OWNER, CH_DEV, '800.1').id;
+  assert.ok(wDb.getByThread(OWNER, CH_OPS, '810.1'), 'watchAllBots 应自动收录未列入 watchBots 的外部 Bot');
+  assert.equal(wDb.getByThread(OWNER, CH_OPS, '820.1'), null, 'USLACKBOT 不应被收录');
   wDb.closeDb();
+  assert.equal(multicaCreated.length, 0, 'Layer 0 Bot 静默入账不应唤醒 Multica');
 
-  // 2. 点快捷回复打开 Modal（带结构化 rich_text 上下文，不露 mrkdwn 星号）
-  await emit({ type: 'block_actions', user: { id: OWNER }, trigger_id: 'trig-1', actions: [{ action_id: 'watch_quick_reply', value: String(wId) }] });
-  const replyModal = openedModals.at(-1).view;
-  assert.equal(replyModal.callback_id, 'home_quick_reply_modal');
-  assert.equal(replyModal.blocks[0].type, 'rich_text');
-  assert.ok(JSON.stringify(replyModal).includes('请确认方案'));
-  assert.ok(!JSON.stringify(replyModal).includes('*你*：'));
+  // 2. 点 AI 起草打开 Modal（带结构化 rich_text 上下文，输入框可选，记录 replyToBotUserId）
+  await emit({ type: 'block_actions', user: { id: OWNER }, trigger_id: 'trig-1', actions: [{ action_id: 'watch_ai_draft', value: String(wId) }] });
+  const draftModal = openedModals.at(-1).view;
+  assert.equal(draftModal.callback_id, 'home_ai_draft_modal');
+  assert.equal(draftModal.blocks[0].type, 'rich_text');
+  assert.ok(JSON.stringify(draftModal).includes('请确认方案'));
+  assert.equal(JSON.parse(draftModal.private_metadata).replyToBotUserId, TEAM_BOT);
 
-  // 3. 含敏感 token 的回复在 ACK 阶段被拦，不发出消息
+  // 3. 含敏感 token 的方向提示在 ACK 阶段被拦
   const fakeSecret = ['xoxb', '123456789012', '123456789012', 'abcdefghijklmnop'].join('-');
   await emit({
     type: 'view_submission', user: { id: OWNER },
     view: {
-      callback_id: 'home_quick_reply_modal',
+      callback_id: 'home_ai_draft_modal',
       private_metadata: JSON.stringify({ targetKind: 'watch', targetId: String(wId), channel: CH_DEV, threadTs: '800.1' }),
-      state: { values: { reply_block: { reply_input: { value: `my token ${fakeSecret}` } }, options_block: { options_input: { selected_options: [{ value: 'auto_close' }] } } } },
+      state: { values: { guidance_block: { guidance_input: { value: `my token ${fakeSecret}` } } } },
     },
   });
   assert.equal(acks.at(-1).payload?.response_action, 'errors');
-  assert.equal(postedMessages.length, 0);
+  assert.ok(acks.at(-1).payload?.errors?.guidance_block);
 
-  // 4. 正常快捷回复发到原 thread 且自动消单
-  await emit({
-    type: 'view_submission', user: { id: OWNER },
-    view: {
-      callback_id: 'home_quick_reply_modal',
-      private_metadata: JSON.stringify({ targetKind: 'watch', targetId: String(wId), channel: CH_DEV, threadTs: '800.1' }),
-      state: { values: { reply_block: { reply_input: { value: '方案 A 可以，直接推进' } }, options_block: { options_input: { selected_options: [{ value: 'auto_close' }] } } } },
-    },
-  });
-  assert.equal(postedMessages.length, 1);
-  assert.equal(postedMessages[0].channel, CH_DEV);
-  assert.equal(postedMessages[0].thread_ts, '800.1');
-  const wDb2 = openThreadWatches(path.join(baseDir, 'items.sqlite'));
-  assert.equal(wDb2.get(wId).status, 'archived');
-  wDb2.closeDb();
-
-  // 5. 快捷交办 Assistant：发 Bot DM + 唤醒 Multica
+  // 4. 快捷交办 Assistant：发 Bot DM + 唤醒 Multica
   await emit({ type: 'block_actions', user: { id: OWNER }, trigger_id: 'trig-2', actions: [{ action_id: 'home_quick_dispatch', value: 'dispatch' }] });
   assert.equal(openedModals.at(-1).view.callback_id, 'home_quick_dispatch_modal');
   await emit({
@@ -650,7 +649,7 @@ test('applyHomeSettings & bridge Modal 集成: 快捷回复、快捷交办、设
   });
   assert.equal(multicaCreated.length, 1);
 
-  // 6. 设置弹窗保存生效
+  // 5. 设置弹窗保存 watchAllBots 等字段生效
   await emit({ type: 'block_actions', user: { id: OWNER }, trigger_id: 'trig-3', actions: [{ action_id: 'home_open_settings', value: 'settings' }] });
   assert.equal(openedModals.at(-1).view.callback_id, 'home_settings_modal');
   await emit({
@@ -659,6 +658,7 @@ test('applyHomeSettings & bridge Modal 集成: 快捷回复、快捷交办、设
       callback_id: 'home_settings_modal',
       state: {
         values: {
+          watch_all_bots_block: { watch_all_bots_input: { selected_options: [{ value: 'watch_all_bots' }] } },
           watch_bots_block: { watch_bots_input: { value: TEAM_BOT } },
           snooze_block: { snooze_input: { value: '60' } },
           fyi_block: { fyi_input: { value: '\\bFYI\\b\n已合入' } },
@@ -669,6 +669,7 @@ test('applyHomeSettings & bridge Modal 集成: 快捷回复、快捷交办、设
     },
   });
   const savedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  assert.equal(savedCfg.home.watchAllBots, true);
   assert.equal(savedCfg.home.snoozeMinutes, 60);
   assert.equal(savedCfg.home.brainDir, '/tmp/fake-brain');
   assert.deepEqual(savedCfg.pausedChannels, [CH_OPS]);
@@ -747,4 +748,173 @@ test('AI 整理引擎: parseAiTriageJson、高优置顶、自动归 FYI 保护 p
   assert.ok(lastViewStr.includes('已整理'));
   assert.ok(lastViewStr.includes('线上 500 确认回滚'));
   assert.ok(lastViewStr.includes('纯进度同步'));
+});
+
+test('sendSlackDraft & slack-cli draft/draft-item: 成功写入、旧草稿冲突降级、密钥与自DM拦截', async (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
+    owner: { name: 'Owner', userId: OWNER, selfDmChannel: SELF_DM, assistant: { name: 'Assistant', botUserId: ASST_BOT } },
+    ledger: { entries: ['mention'], ownerChannel: 'slack_bot' },
+  }));
+  fs.writeFileSync(path.join(dir, 'secrets.json'), JSON.stringify({ SLACK_USER_TOKEN: 'fake-user', SLACK_BOT_TOKEN: 'fake-bot' }));
+
+  const store = openItems(path.join(dir, 'items.sqlite'));
+  const rec = store.record({ entry: 'mention', channel: CH_DEV, messageTs: '100.1', threadTs: '100.1', conversation: `${CH_DEV}:100.1`, requester: OTHER });
+  store.closeDb();
+
+  let mode = 'ok';
+  const calls = [];
+  const mockMcpFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ method: body.method, params: body.params, sid: init.headers['mcp-session-id'] || null });
+    if (body.method === 'initialize') {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json', 'mcp-session-id': 'sid-123' }),
+        text: async () => JSON.stringify({ jsonrpc: '2.0', id: 1, result: { serverInfo: { name: 'Slack MCP' } } }),
+      };
+    }
+    if (mode === 'conflict') {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify({ jsonrpc: '2.0', id: 2, result: { isError: true, content: [{ type: 'text', text: 'attached_draft_exists: A draft already exists for this channel' }] } }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/event-stream' }),
+      text: async () => `data: ${JSON.stringify({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: JSON.stringify({ channel_link: `https://app.slack.com/client/T1/${CH_DEV}` }) }] } })}\n\n`,
+    };
+  };
+
+  // 1. 直接调用 sendSlackDraft（兼容 SSE 响应）
+  const r1 = await sendSlackDraft({ fetch: mockMcpFetch, userToken: 'fake-user', channel: CH_DEV, threadTs: '100.1', message: '方案 A 可以，直接推进' });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.channel_link, `https://app.slack.com/client/T1/${CH_DEV}`);
+  assert.equal(calls.at(-1).sid, 'sid-123');
+  assert.equal(calls.at(-1).params.arguments.thread_ts, '100.1');
+
+  // 2. slack-cli draft-item 正常写入
+  const r2 = await runSlackCli(['draft-item', String(rec.item.id), '收到，按这个推进'], { baseDir: dir, fetch: mockMcpFetch });
+  assert.equal(r2.code, 0);
+  assert.equal(r2.output.ok, true);
+  assert.equal(r2.output.item_id, rec.item.id);
+
+  // 3. 命中旧草稿占位时返回 ATTACHED_DRAFT_EXISTS 且带回 draft_text
+  mode = 'conflict';
+  const r3 = await runSlackCli(['draft', CH_DEV, '100.1', '请顺手补个单测'], { baseDir: dir, fetch: mockMcpFetch });
+  assert.equal(r3.code, 1);
+  assert.equal(r3.output.ok, false);
+  assert.equal(r3.output.error, 'ATTACHED_DRAFT_EXISTS');
+  assert.equal(r3.output.draft_text, '请顺手补个单测');
+
+  // 4. 自 DM 与密钥拦截
+  const r4 = await runSlackCli(['draft', SELF_DM, '-', '记条笔记'], { baseDir: dir, fetch: mockMcpFetch });
+  assert.equal(r4.code, 1);
+  assert.equal(r4.output.error, 'SELF_DM_FORBIDDEN');
+  const fakeSecret = ['xoxp', '123456789012', '123456789012', 'abcdefghijklmnop'].join('-');
+  const r5 = await runSlackCli(['draft', CH_DEV, '100.1', `leak ${fakeSecret}`], { baseDir: dir, fetch: mockMcpFetch });
+  assert.equal(r5.code, 2);
+  assert.equal(r5.output.error, 'SECRET_PATTERN');
+});
+
+test('homeCtrl.runAiDraft: AI 拟稿写入原生草稿 + ATTACHED_DRAFT_EXISTS 私聊降级', async (t) => {
+  const dir = tempDir(t);
+  let clock = Date.UTC(2026, 11, 26, 4, 0);
+  const dbFile = path.join(dir, 'items.sqlite');
+  const itemsStore = openItems(dbFile, { now: () => clock });
+  const watchStore = openThreadWatches(dbFile, { now: () => clock });
+  t.after(() => { itemsStore.closeDb(); watchStore.closeDb(); });
+
+  assert.equal(parseAiDraftJson(`\`\`\`json\n{"draft":"<@${TEAM_BOT}> 同意，请合并"}\n\`\`\``), `<@${TEAM_BOT}> 同意，请合并`);
+
+  const notices = [];
+  const capturedPrompts = [];
+  let draftResult = { ok: true, channel_link: `https://app.slack.com/client/T1/${CH_DEV}` };
+
+  const mockFetch = async (url) => {
+    const method = url.replace('https://slack.com/api/', '').split('?')[0];
+    const ok = (data) => ({ ok: true, json: async () => ({ ok: true, ...data }) });
+    if (method === 'conversations.info') return ok({ channel: { id: CH_DEV, name: 'team-dev' } });
+    if (method === 'conversations.replies') return ok({ messages: [{ ts: '10.1', user: TEAM_BOT, bot_id: 'B1', text: 'PR 已验收，请确认是否合并？' }] });
+    if (method === 'users.info') return ok({ user: { id: TEAM_BOT, real_name: 'Team Bot' } });
+    if (method === 'chat.getPermalink') return ok({ permalink: 'https://example.slack.com/archives/C1/p101' });
+    return ok({});
+  };
+
+  const ctrl = createHomeController({
+    fetch: mockFetch, botToken: 'fake-bot', userToken: 'fake-user', ownerId: OWNER, ownerName: 'Owner', assistantBotUserId: ASST_BOT,
+    getItemsStore: () => itemsStore, getWatchStore: () => watchStore,
+    getHomeConfig: () => ({ enabled: true, pinReaction: 'pushpin', watchAllBots: true, watchBots: [TEAM_BOT], fyiPatterns: [], aiTriageNote: '', aiTriageCli: '/fake/codex', aiTriageArgs: ['exec'], snoozeMinutes: 120, fallbackPollMinutes: 15 }),
+    getLedgerConfig: () => ({ autoResolve: [], workHours: { timezone: 'Asia/Singapore' } }),
+    notifyOwner: async (text) => { notices.push(text); },
+    runTriageCli: async (_cli, _args, prompt) => {
+      capturedPrompts.push(prompt);
+      return { code: 0, stdout: JSON.stringify({ draft: `<@${TEAM_BOT}> 同意按方案 A 合并，顺手补一下单测。` }), stderr: '' };
+    },
+    sendDraftImpl: async () => draftResult,
+    now: () => clock,
+    logger: { log: () => {}, error: () => {} },
+  });
+
+  // 1. 成功写入草稿
+  const okRes = await ctrl.runAiDraft({ channel: CH_DEV, threadTs: '10.1', guidance: '同意合并，补单测', replyToBotUserId: TEAM_BOT });
+  assert.equal(okRes.ok, true);
+  assert.ok(capturedPrompts[0].includes(TEAM_BOT));
+  assert.ok(notices.at(-1).includes('AI 草稿已写入'));
+
+  // 2. 撞上同频道旧草稿：降级把文案发到主人私聊
+  draftResult = { ok: false, error: 'ATTACHED_DRAFT_EXISTS' };
+  const conflictRes = await ctrl.runAiDraft({ channel: CH_DEV, threadTs: '10.1', guidance: '同意合并', replyToBotUserId: TEAM_BOT });
+  assert.equal(conflictRes.ok, false);
+  assert.equal(conflictRes.error, 'ATTACHED_DRAFT_EXISTS');
+  assert.ok(notices.at(-1).includes('旧草稿占位'));
+  assert.ok(notices.at(-1).includes('同意按方案 A 合并'));
+});
+
+test('item-cli agenda & watch-done/watch-ignore/watch-snooze: Chief of Staff 统一议程与轨道 2 批处理', (t) => {
+  const dir = tempDir(t);
+  let clock = Date.UTC(2026, 11, 26, 5, 0);
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
+    owner: { name: 'Owner', userId: OWNER, selfDmChannel: SELF_DM, assistant: { name: 'Assistant', botUserId: ASST_BOT } },
+    ledger: { entries: ['mention'], ownerChannel: 'slack_bot' },
+    home: { enabled: true, watchAllBots: true, snoozeMinutes: 90 },
+  }));
+
+  const dbFile = path.join(dir, 'items.sqlite');
+  const itemsStore = openItems(dbFile, { now: () => clock });
+  const rec = itemsStore.record({ entry: 'mention', channel: CH_DEV, messageTs: '50.1', threadTs: '50.1', conversation: `${CH_DEV}:50.1`, requester: OTHER });
+  itemsStore.setOutcome(rec.item.id, 'manual', { topic: '审批上线单', summary: '需要手动点确认' });
+  itemsStore.closeDb();
+
+  const wStore = openThreadWatches(dbFile, { now: () => clock });
+  const w1 = wStore.recordBotMention(OWNER, { channel: CH_DEV, threadTs: '60.1', messageTs: '60.1', senderId: TEAM_BOT, text: 'PROJ-9901 请确认合码', title: 'PROJ-9901' });
+  const w2 = wStore.recordBotMention(OWNER, { channel: CH_OPS, threadTs: '70.1', messageTs: '70.1', senderId: TEAM_BOT, text: 'FYI 已发布', isFyi: true });
+  wStore.closeDb();
+
+  const ag = runItemCli(['agenda', '--include-fyi'], { baseDir: dir, now: () => clock });
+  assert.equal(ag.ok, true);
+  assert.equal(ag.counts.total_action_needed, 2);
+  assert.equal(ag.counts.manual, 1);
+  assert.equal(ag.counts.bot_or_pin, 1);
+  assert.equal(ag.owner_actions[0].topic, '审批上线单');
+  assert.equal(ag.bot_and_pin_watches[0].id, w1.id);
+  assert.equal(ag.fyi_recent.length, 1);
+  assert.equal(ag.fyi_recent[0].id, w2.id);
+
+  const snz = runItemCli(['watch-snooze', String(w1.id), '--minutes', '45'], { baseDir: dir, now: () => clock });
+  assert.equal(snz.ok, true);
+  assert.equal(snz.watch.status, 'snoozed');
+
+  const done = runItemCli(['watch-done', String(w1.id)], { baseDir: dir, now: () => clock });
+  assert.equal(done.ok, true);
+  assert.equal(done.watch.status, 'archived');
+
+  const ign = runItemCli(['watch-ignore', String(w2.id)], { baseDir: dir, now: () => clock });
+  assert.equal(ign.ok, true);
+  assert.equal(ign.watch.status, 'archived');
 });
